@@ -1,4 +1,4 @@
-/* DeskPort UI — Tauri v2 frontend (vanilla JS, no build step, no dependencies). */
+/* Airlock UI — Tauri v2 frontend (vanilla JS, no build step, no dependencies). */
 (function () {
   "use strict";
 
@@ -11,7 +11,7 @@
     window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === "function"
   );
 
-  var THEME_KEY = "deskport.theme";
+  var THEME_KEY = "airlock.theme";
 
   // Mirror the inline <head> boot script: keeps a saved theme even if a strict
   // CSP ever blocks inline scripts.
@@ -114,7 +114,7 @@
     return {
       version: "0.2.0",
       platform: "windows",
-      dataDir: "C:\\Users\\you\\AppData\\Roaming\\io.github.yyh001.deskport",
+      dataDir: "C:\\Users\\you\\AppData\\Roaming\\io.github.catnuko.airlock",
       tools: TOOL_NAMES.slice(),
       config: {
         port: 3334,
@@ -127,7 +127,9 @@
         ],
         defaultShell: "auto",
         defaultTimeoutSec: 60,
-        maxOutputChars: 20000
+        maxOutputChars: 20000,
+        authEnabled: true,
+        autoStart: false
       },
       tunnelConfig: {
         mode: "quick",
@@ -150,8 +152,8 @@
         startedAt: now - 7 * 60 * 1000,
         localUrl: "http://127.0.0.1:3334/mcp",
         logs: [
-          "[09:41:02] DeskPort 0.2.0 启动",
-          "[09:41:02] data dir: C:\\Users\\you\\AppData\\Roaming\\io.github.yyh001.deskport",
+          "[09:41:02] Airlock 0.2.0 启动",
+          "[09:41:02] data dir: C:\\Users\\you\\AppData\\Roaming\\io.github.catnuko.airlock",
           "[09:41:03] listening on http://127.0.0.1:3334",
           "[09:41:03] MCP endpoint ready: /mcp",
           "[09:42:19] oauth: client registered (Claude Desktop)",
@@ -340,7 +342,7 @@
   }
 
   function previewOnly() {
-    showToast("浏览器预览模式 · 请在 DeskPort 桌面端操作");
+    showToast("浏览器预览模式 · 请在 Airlock 桌面端操作");
     return false;
   }
 
@@ -632,7 +634,9 @@
       }),
       defaultShell: config.defaultShell,
       defaultTimeoutSec: Number(config.defaultTimeoutSec),
-      maxOutputChars: Number(config.maxOutputChars)
+      maxOutputChars: Number(config.maxOutputChars),
+      authEnabled: config.authEnabled !== false,
+      autoStart: Boolean(config.autoStart)
     };
     if (overrides) {
       Object.keys(overrides).forEach(function (key) {
@@ -856,7 +860,7 @@
         "</span>" +
         '<div class="notice-body">' +
         '<p class="notice-title">未检测到 ngrok</p>' +
-        '<p class="notice-desc">请先安装 ngrok 并加入 PATH，DeskPort 会调用本机二进制。</p>' +
+        '<p class="notice-desc">请先安装 ngrok 并加入 PATH，Airlock 会调用本机二进制。</p>' +
         "</div>" +
         "</div>"
       );
@@ -1052,7 +1056,7 @@
           "</div>";
       } else {
         els.hero.innerHTML =
-          '<div class="hero-loading"><span class="status-dot starting"></span><span>正在连接 DeskPort 核心…</span></div>';
+          '<div class="hero-loading"><span class="status-dot starting"></span><span>正在连接 Airlock 核心…</span></div>';
       }
       return;
     }
@@ -1426,7 +1430,7 @@
         (snapshot.binaries.ngrokInstalled === false
           ? '<div class="callout amber">' +
             icon("alert") +
-            "<div><strong>未检测到 ngrok。</strong> 请先安装 ngrok 并加入 PATH，DeskPort 会在启动隧道时调用本机二进制。</div></div>"
+            "<div><strong>未检测到 ngrok。</strong> 请先安装 ngrok 并加入 PATH，Airlock 会在启动隧道时调用本机二进制。</div></div>"
           : "");
     }
 
@@ -1544,6 +1548,56 @@
       (ui.busy ? " disabled" : "") +
       " />" +
       '<span class="field-hint">范围 2,000 – 100,000。</span>' +
+      "</label>" +
+      "</div>" +
+      '<div class="safety ' +
+      (snapshot.config.authEnabled !== false ? "" : "warn") +
+      '">' +
+      '<span class="safety-icon">' +
+      icon(snapshot.config.authEnabled !== false ? "shield" : "alert") +
+      "</span>" +
+      '<div class="safety-body">' +
+      '<div class="safety-title">OAuth 2.1 认证 <span class="badge ' +
+      (snapshot.config.authEnabled !== false ? "badge-green" : "badge-red") +
+      '">' +
+      (snapshot.config.authEnabled !== false ? "已开启" : "已关闭") +
+      "</span></div>" +
+      '<p class="safety-desc">' +
+      (snapshot.config.authEnabled !== false
+        ? "客户端需完成 OAuth 授权才能调用 MCP 工具。"
+        : "风险：任何拿到 MCP 地址的人都能执行本机命令，绝不要用于公网隧道。") +
+      "</p>" +
+      "</div>" +
+      '<label class="switch" title="' +
+      (snapshot.config.authEnabled !== false ? "关闭认证" : "开启认证") +
+      '">' +
+      '<input type="checkbox" data-change="auth" aria-label="启用 OAuth 认证" ' +
+      (snapshot.config.authEnabled !== false ? "checked " : "") +
+      (ui.busy ? "disabled " : "") +
+      "/>" +
+      '<span class="track"></span>' +
+      "</label>" +
+      "</div>" +
+      '<div class="safety">' +
+      '<span class="safety-icon">' +
+      icon("check") +
+      "</span>" +
+      '<div class="safety-body">' +
+      '<div class="safety-title">开机自启动 <span class="badge ' +
+      (snapshot.config.autoStart ? "badge-green" : "") +
+      '">' +
+      (snapshot.config.autoStart ? "已开启" : "已关闭") +
+      "</span></div>" +
+      '<p class="safety-desc">登录 Windows 后自动在后台启动服务与隧道。</p>' +
+      "</div>" +
+      '<label class="switch" title="' +
+      (snapshot.config.autoStart ? "关闭开机自启" : "开启开机自启") +
+      '">' +
+      '<input type="checkbox" data-change="autostart" aria-label="开机自启动" ' +
+      (snapshot.config.autoStart ? "checked " : "") +
+      (ui.busy ? "disabled " : "") +
+      "/>" +
+      '<span class="track"></span>' +
       "</label>" +
       "</div>" +
       '<div class="form-foot">' +
@@ -1853,7 +1907,7 @@
         '<div class="list-empty">' +
         (ui.loadError ? "状态不可用" : "正在读取本地状态…") +
         "<br><span>" +
-        esc(ui.loadError || "DeskPort 核心启动后会自动载入") +
+        esc(ui.loadError || "Airlock 核心启动后会自动载入") +
         "</span></div>";
       return;
     }
@@ -2084,6 +2138,34 @@
     );
   }
 
+  async function toggleAuth(checked) {
+    if (!ensureInteractive()) {
+      renderAll({ force: true });
+      return;
+    }
+    if (ui.busy) return;
+    if (!checked && !window.confirm("关闭 OAuth 后，任何拿到 MCP 地址的人都能执行本机命令。仅可在回环或可信内网使用，确认继续？")) {
+      renderAll({ force: true });
+      return;
+    }
+    await persistConfig(
+      configFromSnapshot({ authEnabled: Boolean(checked) }),
+      checked ? "OAuth 认证已开启" : "OAuth 认证已关闭（请仅用于本机/可信内网）"
+    );
+  }
+
+  async function toggleAutoStart(checked) {
+    if (!ensureInteractive()) {
+      renderAll({ force: true });
+      return;
+    }
+    if (ui.busy) return;
+    await persistConfig(
+      configFromSnapshot({ autoStart: Boolean(checked) }),
+      checked ? "开机自启动已开启" : "开机自启动已关闭"
+    );
+  }
+
   function setTunnelMode(mode) {
     if (mode !== "quick" && mode !== "named" && mode !== "ngrok") return;
     if (ui.draft.mode === mode) return;
@@ -2204,7 +2286,7 @@
 
   async function checkForUpdates(silent) {
     if (!IS_TAURI) {
-      if (!silent) showToast("浏览器预览模式 · 请在 DeskPort 桌面端检查更新");
+      if (!silent) showToast("浏览器预览模式 · 请在 Airlock 桌面端检查更新");
       return;
     }
     if (ui.update.checking || ui.update.installing) return;
@@ -2537,6 +2619,14 @@
       }
       if (target.matches('[data-change="restrict"]')) {
         toggleRestrict(target.checked);
+        return;
+      }
+      if (target.matches('[data-change="auth"]')) {
+        toggleAuth(target.checked);
+        return;
+      }
+      if (target.matches('[data-change="autostart"]')) {
+        toggleAutoStart(target.checked);
       }
     });
 

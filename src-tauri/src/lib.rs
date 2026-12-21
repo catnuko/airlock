@@ -1,4 +1,4 @@
-//! DeskPort application shell: window, tray, cleanup and the 15 IPC commands.
+//! Airlock application shell: window, tray, cleanup and the IPC commands.
 
 mod config;
 mod db;
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 
@@ -118,7 +119,11 @@ fn clear_logs(state: State<'_, Arc<AppState>>) -> state::AppStateSnapshot {
 }
 
 #[tauri::command]
-fn save_config(config: ServerConfig, state: State<'_, Arc<AppState>>) -> state::AppStateSnapshot {
+fn save_config(
+    config: ServerConfig,
+    state: State<'_, Arc<AppState>>,
+    app: tauri::AppHandle,
+) -> state::AppStateSnapshot {
     let state = state.inner().clone();
     let mut config = config;
     config.normalize();
@@ -126,7 +131,21 @@ fn save_config(config: ServerConfig, state: State<'_, Arc<AppState>>) -> state::
         state.push_server_log(format!("Failed to save config.json: {err}"));
     }
     let port_changed = state.config().port != config.port;
-    state.replace_config(config);
+    state.replace_config(config.clone());
+
+    // Keep the OS autostart registration in sync with config.
+    let autolaunch = app.autolaunch();
+    let enabled = autolaunch.is_enabled().unwrap_or(false);
+    if config.auto_start && !enabled {
+        if let Err(err) = autolaunch.enable() {
+            state.push_server_log(format!("Failed to enable autostart: {err}"));
+        }
+    } else if !config.auto_start && enabled {
+        if let Err(err) = autolaunch.disable() {
+            state.push_server_log(format!("Failed to disable autostart: {err}"));
+        }
+    }
+
     if port_changed && state.server_running() {
         state.push_server_log("Port changed. Restart the MCP server to apply it.");
     }
@@ -389,9 +408,25 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .setup(|app| {
             let data_dir = data_dir_from_app(app.handle());
             let state = AppState::open(&data_dir)?;
+            let want_autostart = state.config().auto_start;
+            let autolaunch = app.autolaunch();
+            let enabled = autolaunch.is_enabled().unwrap_or(false);
+            if want_autostart && !enabled {
+                if let Err(err) = autolaunch.enable() {
+                    state.push_server_log(format!("Failed to enable autostart: {err}"));
+                }
+            } else if !want_autostart && enabled {
+                if let Err(err) = autolaunch.disable() {
+                    state.push_server_log(format!("Failed to disable autostart: {err}"));
+                }
+            }
             app.manage(Arc::clone(&state));
 
             let handle = app.handle().clone();

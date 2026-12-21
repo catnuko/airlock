@@ -78,6 +78,13 @@ pub struct ServerConfig {
     pub default_timeout_sec: u64,
     #[serde(default = "default_max_output_chars")]
     pub max_output_chars: usize,
+    /// When false, the MCP endpoint accepts requests without a bearer token.
+    /// Only safe on a trusted loopback / private network — never expose it publicly.
+    #[serde(default = "default_true")]
+    pub auth_enabled: bool,
+    /// Register the app to launch at OS login.
+    #[serde(default)]
+    pub auto_start: bool,
 }
 
 impl Default for ServerConfig {
@@ -94,6 +101,8 @@ impl Default for ServerConfig {
             default_shell: ShellKind::Auto,
             default_timeout_sec: DEFAULT_TIMEOUT_SEC,
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
+            auth_enabled: true,
+            auto_start: false,
         }
     }
 }
@@ -551,6 +560,8 @@ mod tests {
             default_shell: ShellKind::Powershell,
             default_timeout_sec: 9999,
             max_output_chars: 1,
+            auth_enabled: true,
+            auto_start: false,
         };
         cfg.normalize();
         assert_eq!(cfg.port, DEFAULT_PORT);

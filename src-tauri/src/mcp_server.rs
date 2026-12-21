@@ -1222,54 +1222,62 @@ fn mcp_endpoint(
     body: &[u8],
     base_url: &str,
 ) -> Resp {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            let value = value.trim();
-            let lower = value.to_ascii_lowercase();
-            lower
-                .starts_with("bearer ")
-                .then(|| value[7..].trim().to_string())
-        })
-        .unwrap_or_default();
-
-    let authenticated = if token.is_empty() {
-        false
-    } else {
-        state
-            .db
-            .find_token(&token, "access", config::now_ms())
-            .ok()
-            .flatten()
-            .is_some()
+    // Auth can be disabled explicitly in config (loopback / trusted network only).
+    let auth_required = {
+        let cfg = state.config();
+        cfg.auth_enabled
     };
 
-    if !authenticated {
-        let metadata = if token.is_empty() {
-            state.push_server_log(format!("MCP 401 ({method} /mcp): missing bearer token"));
-            format!(
-                "Bearer resource_metadata=\"{base_url}/.well-known/oauth-protected-resource\", scope=\"{SCOPE}\""
-            )
+    if auth_required {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                let value = value.trim();
+                let lower = value.to_ascii_lowercase();
+                lower
+                    .starts_with("bearer ")
+                    .then(|| value[7..].trim().to_string())
+            })
+            .unwrap_or_default();
+
+        let authenticated = if token.is_empty() {
+            false
         } else {
-            state.push_server_log(format!(
-                "MCP 401 ({method} /mcp): invalid or expired bearer token"
-            ));
-            format!(
-                "Bearer error=\"invalid_token\", error_description=\"A valid OAuth 2.1 bearer token is required\", resource_metadata=\"{base_url}/.well-known/oauth-protected-resource\", scope=\"{SCOPE}\""
-            )
+            state
+                .db
+                .find_token(&token, "access", config::now_ms())
+                .ok()
+                .flatten()
+                .is_some()
         };
-        let mut response = json_error(
-            StatusCode::UNAUTHORIZED,
-            "invalid_token",
-            "A valid OAuth 2.1 bearer token is required",
-        );
-        if let Ok(value) = HeaderValue::from_str(&metadata) {
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, value);
+
+        if !authenticated {
+            let metadata = if token.is_empty() {
+                state.push_server_log(format!("MCP 401 ({method} /mcp): missing bearer token"));
+                format!(
+                    "Bearer resource_metadata=\"{base_url}/.well-known/oauth-protected-resource\", scope=\"{SCOPE}\""
+                )
+            } else {
+                state.push_server_log(format!(
+                    "MCP 401 ({method} /mcp): invalid or expired bearer token"
+                ));
+                format!(
+                    "Bearer error=\"invalid_token\", error_description=\"A valid OAuth 2.1 bearer token is required\", resource_metadata=\"{base_url}/.well-known/oauth-protected-resource\", scope=\"{SCOPE}\""
+                )
+            };
+            let mut response = json_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "A valid OAuth 2.1 bearer token is required",
+            );
+            if let Ok(value) = HeaderValue::from_str(&metadata) {
+                response
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, value);
+            }
+            return response;
         }
-        return response;
     }
 
     match *method {
