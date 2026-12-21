@@ -1,16 +1,17 @@
-# DeskPort — 本机 MCP 桥
+# Airlock — 本机 MCP 桥
 
 > 把本机变成一个安全、可授权的 MCP 服务：内置 Streamable HTTP + OAuth 2.1/PKCE，
 > 一个 Rust 单二进制，不需要 Node.js 运行时。
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/yyh-001/DeskPort?display_name=tag&include_prereleases)](https://github.com/yyh-001/DeskPort/releases)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
+
+> Fork of [yyh-001/DeskPort](https://github.com/yyh-001/DeskPort) @ `50dd2ec` — 上游 MIT 声明见 [LICENSE.upstream](LICENSE.upstream)。
 
 ---
 
-## 简介 · What is DeskPort
+## 简介 · What is Airlock
 
-**DeskPort** 是一个极简的跨平台桌面应用（Tauri v2 + Rust）。它在 `127.0.0.1:3334` 上启动内置的
+**Airlock** 是一个极简的跨平台桌面应用（Tauri v2 + Rust）。它在 `127.0.0.1:3334` 上启动内置的
 MCP Streamable HTTP 服务，把选定的本机工作区（文件夹）以 **11 个文件 / Shell 工具**的形式
 暴露给你信任的 AI 客户端 —— Claude、ChatGPT、Cursor 等。
 
@@ -20,7 +21,7 @@ MCP Streamable HTTP 服务，把选定的本机工作区（文件夹）以 **11 
 - **一键公网接入**：内置 Cloudflare Quick / Named Tunnel 与 ngrok 隧道管理，含 cloudflared 一键下载安装
 - **系统托盘常驻**：关闭窗口只是隐藏，服务与隧道继续后台运行
 
-**DeskPort** is a minimal cross-platform desktop app (Tauri v2 + Rust) that runs a built-in
+**Airlock** is a minimal cross-platform desktop app (Tauri v2 + Rust) that runs a built-in
 MCP Streamable HTTP server on `127.0.0.1:3334`. It exposes the workspaces (folders) you choose
 through **11 file & shell tools** to the AI clients you trust — no Node.js runtime, one binary.
 
@@ -63,7 +64,7 @@ through **11 file & shell tools** to the AI clients you trust — no Node.js run
 > 最新版本 **v0.2.0**：Windows / macOS（Apple Silicon 与 Intel）/ Linux，共 9 个安装包。
 > 也可以直接用下面的源码构建。
 
-发版后从 [Releases](https://github.com/yyh-001/DeskPort/releases) 下载。两种形态都提供：
+发版后从 [Releases](https://github.com/catnuko/airlock/releases) 下载。两种形态都提供：
 
 **免安装版 · Portable**（推荐，解压即用，不写注册表、不建快捷方式）
 
@@ -89,8 +90,8 @@ through **11 file & shell tools** to the AI clients you trust — no Node.js run
 （Linux：`libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev`）。
 
 ```bash
-git clone https://github.com/yyh-001/DeskPort.git
-cd DeskPort
+git clone https://github.com/catnuko/airlock.git
+cd airlock
 npm install          # 只装 @tauri-apps/cli
 npm run dev          # 开发模式（tauri dev）
 npm run build        # 产出安装包（tauri build）
@@ -102,7 +103,7 @@ npm run build        # 产出安装包（tauri build）
 
 ## 30 秒接入 · Connect in 30 seconds
 
-1. 打开 DeskPort，在 **工作区** 中添加要开放的文件夹，保持「仅限白名单目录访问」开启。
+1. 打开 Airlock，在 **工作区** 中添加要开放的文件夹，保持「仅限白名单目录访问」开启。
 2. 点击 **一键启动**，复制顶部的 MCP 地址：
    - 仅本地：`http://127.0.0.1:3334/mcp`
    - 公网隧道：`https://<your-tunnel-domain>/mcp`
@@ -120,7 +121,7 @@ Claude Desktop / claude.ai 的自定义连接器（Connectors）中粘贴远端 
 
 **ChatGPT（Developer mode / Connectors）**
 
-在 Connectors 中添加自定义 MCP 服务器，填写 `https://.../mcp`，按提示在 DeskPort 授权页点击
+在 Connectors 中添加自定义 MCP 服务器，填写 `https://.../mcp`，按提示在 Airlock 授权页点击
 「允许连接」。
 
 **Cursor**
@@ -136,7 +137,7 @@ Claude Desktop / claude.ai 的自定义连接器（Connectors）中粘贴远端 
 }
 ```
 
-客户端会打开系统浏览器进入 DeskPort 授权页；确认应用名与开放工作区后批准即可。
+客户端会打开系统浏览器进入 Airlock 授权页；确认应用名与开放工作区后批准即可。
 已授权的客户端可在 **日志与授权** 页随时吊销。
 
 ---
@@ -144,7 +145,7 @@ Claude Desktop / claude.ai 的自定义连接器（Connectors）中粘贴远端 
 ## 项目结构 · Layout
 
 ```
-DeskPort/
+airlock/
 ├─ src-tauri/                  Rust 内核（Tauri v2）
 │  ├─ src/
 │  │  ├─ lib.rs                命令注册、托盘、启动流程
@@ -230,4 +231,7 @@ git push origin v0.2.0
 
 ## License
 
-[MIT](LICENSE) © 2026 DeskPort Contributors
+[MITNC-1.0](LICENSE) © 2026 catnuko
+
+Derivative of [DeskPort](https://github.com/yyh-001/DeskPort) © 2026 DeskPort Contributors,
+whose original MIT license notice is preserved in [LICENSE.upstream](LICENSE.upstream).

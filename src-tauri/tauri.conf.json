@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "DeskPort",
+  "productName": "Airlock",
   "version": "0.2.0",
-  "identifier": "io.github.yyh001.deskport",
+  "identifier": "io.github.catnuko.airlock",
   "build": {
     "frontendDist": "../ui"
   },
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "DeskPort",
+        "title": "Airlock",
         "width": 820,
         "height": 620,
         "minWidth": 680,
@@ -30,9 +30,9 @@
     "active": true,
     "targets": "all",
     "category": "DeveloperTool",
-    "shortDescription": "Local MCP bridge with OAuth 2.1 and tunnels",
-    "longDescription": "DeskPort turns your machine into an OAuth-protected MCP Streamable HTTP server for trusted AI clients, with workspace allow-listing, 11 file/shell tools and one-click Cloudflare/ngrok tunnels.",
-    "copyright": "Copyright © 2026 DeskPort Contributors",
+    "shortDescription": "Local MCP bridge with optional OAuth and tunnels",
+    "longDescription": "Airlock turns your machine into a MCP Streamable HTTP server for trusted AI clients, with optional OAuth 2.1, workspace allow-listing, 11 file/shell tools and one-click Cloudflare/ngrok tunnels.",
+    "copyright": "Copyright © 2026 catnuko; DeskPort Contributors",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

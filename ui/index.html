@@ -4,13 +4,13 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark light" />
-  <meta name="description" content="DeskPort — 把本机文件夹变成可被 AI 安全访问的 MCP 端口。" />
-  <title>DeskPort</title>
+  <meta name="description" content="Airlock — 把本机文件夹变成可被 AI 安全访问的 MCP 端口。" />
+  <title>Airlock</title>
   <script>
     (function () {
       var theme = "dark";
       try {
-        var saved = localStorage.getItem("deskport.theme");
+        var saved = localStorage.getItem("airlock.theme");
         if (saved === "light" || saved === "dark") {
           theme = saved;
         } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
@@ -129,7 +129,7 @@
             <rect x="8.1" y="8.1" width="7.8" height="7.8" rx="2.1" fill="currentColor" />
           </svg>
         </span>
-        <span class="brand-name">DeskPort</span>
+        <span class="brand-name">Airlock</span>
         <span class="version" id="versionBadge">v0.2.0</span>
         <button class="update-pill" id="updatePill" data-action="show-update" hidden></button>
         <span class="preview-flag" id="previewFlag" hidden>预览</span>
@@ -152,13 +152,13 @@
       <section class="hero" id="hero" aria-live="polite">
         <div class="hero-loading">
           <span class="status-dot starting"></span>
-          <span>正在连接 DeskPort 核心…</span>
+          <span>正在连接 Airlock 核心…</span>
         </div>
       </section>
 
       <section class="panel">
         <div class="panel-head">
-          <div class="segmented" role="tablist" aria-label="DeskPort 主导航">
+          <div class="segmented" role="tablist" aria-label="Airlock 主导航">
             <button class="seg active" role="tab" id="tab-workspaces" data-action="switch-tab" data-tab="workspaces" aria-selected="true" aria-controls="panelBody">工作区</button>
             <button class="seg" role="tab" id="tab-tunnel" data-action="switch-tab" data-tab="tunnel" aria-selected="false" aria-controls="panelBody" tabindex="-1">隧道与接入</button>
             <button class="seg" role="tab" id="tab-logs" data-action="switch-tab" data-tab="logs" aria-selected="false" aria-controls="panelBody" tabindex="-1">日志与授权</button>

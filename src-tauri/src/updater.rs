@@ -1,6 +1,6 @@
 //! In-app software update checker and installer backed by GitHub Releases.
 //!
-//! Uses `ureq` directly against `yyh-001/DeskPort` so updates work for both
+//! Uses `ureq` directly against `catnuko/airlock` so updates work for both
 //! NSIS/MSI installers and portable executables without requiring a separate
 //! signing pipeline.
 
@@ -17,13 +17,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::Emitter;
 
-const GITHUB_OWNER_REPO: &str = "yyh-001/DeskPort";
+const GITHUB_OWNER_REPO: &str = "catnuko/airlock";
 const LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/yyh-001/DeskPort/releases/latest";
-const RELEASES_URL: &str = "https://github.com/yyh-001/DeskPort/releases";
+    "https://api.github.com/repos/catnuko/airlock/releases/latest";
+const RELEASES_URL: &str = "https://github.com/catnuko/airlock/releases";
 const ALLOWED_DOWNLOAD_PREFIX: &str =
-    "https://github.com/yyh-001/DeskPort/releases/download/";
-const ALLOWED_PAGE_PREFIX: &str = "https://github.com/yyh-001/DeskPort/";
+    "https://github.com/catnuko/airlock/releases/download/";
+const ALLOWED_PAGE_PREFIX: &str = "https://github.com/catnuko/airlock/";
 const USER_AGENT: &str = concat!("DeskPort/", env!("CARGO_PKG_VERSION"));
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 const MIN_UPDATE_BYTES: u64 = 64 * 1024;
@@ -744,70 +744,70 @@ mod tests {
             ReleaseAsset {
                 name: "DeskPort_0.2.0_x64-setup.exe".into(),
                 browser_download_url:
-                    "https://github.com/yyh-001/DeskPort/releases/download/v0.2.0/DeskPort_0.2.0_x64-setup.exe"
+                    "https://github.com/catnuko/airlock/releases/download/v0.2.0/DeskPort_0.2.0_x64-setup.exe"
                         .into(),
                 size: 10_000_000,
             },
             ReleaseAsset {
                 name: "DeskPort_0.2.0_x64_en-US.msi".into(),
                 browser_download_url:
-                    "https://github.com/yyh-001/DeskPort/releases/download/v0.2.0/DeskPort_0.2.0_x64_en-US.msi"
+                    "https://github.com/catnuko/airlock/releases/download/v0.2.0/DeskPort_0.2.0_x64_en-US.msi"
                         .into(),
                 size: 12_000_000,
             },
             ReleaseAsset {
                 name: "deskport_windows_x64.exe".into(),
                 browser_download_url:
-                    "https://github.com/yyh-001/DeskPort/releases/download/v0.2.0/deskport_windows_x64.exe"
+                    "https://github.com/catnuko/airlock/releases/download/v0.2.0/deskport_windows_x64.exe"
                         .into(),
                 size: 7_500_000,
             },
             ReleaseAsset {
                 name: "DeskPort_0.2.0_aarch64.dmg".into(),
                 browser_download_url:
-                    "https://github.com/yyh-001/DeskPort/releases/download/v0.2.0/DeskPort_0.2.0_aarch64.dmg"
+                    "https://github.com/catnuko/airlock/releases/download/v0.2.0/DeskPort_0.2.0_aarch64.dmg"
                         .into(),
                 size: 9_000_000,
             },
             ReleaseAsset {
                 name: "DeskPort_0.2.0_x64.dmg".into(),
                 browser_download_url:
-                    "https://github.com/yyh-001/DeskPort/releases/download/v0.2.0/DeskPort_0.2.0_x64.dmg"
+                    "https://github.com/catnuko/airlock/releases/download/v0.2.0/DeskPort_0.2.0_x64.dmg"
                         .into(),
                 size: 9_500_000,
             },
             ReleaseAsset {
                 name: "deskport_darwin_aarch64".into(),
                 browser_download_url:
-                    "https://github.com/yyh-001/DeskPort/releases/download/v0.2.0/deskport_darwin_aarch64"
+                    "https://github.com/catnuko/airlock/releases/download/v0.2.0/deskport_darwin_aarch64"
                         .into(),
                 size: 7_000_000,
             },
             ReleaseAsset {
                 name: "deskport_darwin_x64".into(),
                 browser_download_url:
-                    "https://github.com/yyh-001/DeskPort/releases/download/v0.2.0/deskport_darwin_x64"
+                    "https://github.com/catnuko/airlock/releases/download/v0.2.0/deskport_darwin_x64"
                         .into(),
                 size: 7_100_000,
             },
             ReleaseAsset {
                 name: "DeskPort_0.2.0_amd64.AppImage".into(),
                 browser_download_url:
-                    "https://github.com/yyh-001/DeskPort/releases/download/v0.2.0/DeskPort_0.2.0_amd64.AppImage"
+                    "https://github.com/catnuko/airlock/releases/download/v0.2.0/DeskPort_0.2.0_amd64.AppImage"
                         .into(),
                 size: 80_000_000,
             },
             ReleaseAsset {
                 name: "DeskPort_0.2.0_amd64.deb".into(),
                 browser_download_url:
-                    "https://github.com/yyh-001/DeskPort/releases/download/v0.2.0/DeskPort_0.2.0_amd64.deb"
+                    "https://github.com/catnuko/airlock/releases/download/v0.2.0/DeskPort_0.2.0_amd64.deb"
                         .into(),
                 size: 8_000_000,
             },
             ReleaseAsset {
                 name: "deskport_linux_x64".into(),
                 browser_download_url:
-                    "https://github.com/yyh-001/DeskPort/releases/download/v0.2.0/deskport_linux_x64"
+                    "https://github.com/catnuko/airlock/releases/download/v0.2.0/deskport_linux_x64"
                         .into(),
                 size: 7_200_000,
             },
@@ -917,12 +917,12 @@ mod tests {
     #[test]
     fn url_and_asset_name_validation_rejects_untrusted_targets() {
         assert!(validate_download_url(
-            "https://github.com/yyh-001/DeskPort/releases/download/v0.2.0/deskport_windows_x64.exe"
+            "https://github.com/catnuko/airlock/releases/download/v0.2.0/deskport_windows_x64.exe"
         )
         .is_ok());
         assert!(validate_download_url("https://evil.example.com/payload.exe").is_err());
-        assert!(validate_download_url("http://github.com/yyh-001/DeskPort/releases/download/v0.2.0/a.exe").is_err());
-        assert!(validate_release_page_url("https://github.com/yyh-001/DeskPort/releases/tag/v0.2.0").is_ok());
+        assert!(validate_download_url("http://github.com/catnuko/airlock/releases/download/v0.2.0/a.exe").is_err());
+        assert!(validate_release_page_url("https://github.com/catnuko/airlock/releases/tag/v0.2.0").is_ok());
         assert!(validate_release_page_url("javascript:alert(1)").is_err());
         assert!(sanitize_asset_name("../evil.exe").is_err());
         assert!(sanitize_asset_name("deskport_windows_x64.exe").is_ok());
