@@ -274,7 +274,7 @@ fn start_server_inner(state: &Arc<AppState>) -> Result<(), String> {
     }
     let port = state.config().port;
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|err| {
-        format!("Cannot listen on 127.0.0.1:{port}: {err} (is another DeskPort instance running?)")
+        format!("Cannot listen on 127.0.0.1:{port}: {err} (is another Airlock instance running?)")
     })?;
     listener
         .set_nonblocking(true)
@@ -343,16 +343,16 @@ fn show_main_window(app: &tauri::AppHandle) {
 
 fn setup_tray(app: &mut tauri::App, state: Arc<AppState>) -> tauri::Result<()> {
     let menu = MenuBuilder::new(app)
-        .text("show", "显示 DeskPort")
+        .text("show", "显示 Airlock")
         .text("copy-url", "复制 MCP URL")
         .text("toggle", "启动 / 停止全部")
         .text("check-update", "检查更新")
         .separator()
-        .text("quit", "退出 DeskPort")
+        .text("quit", "退出 Airlock")
         .build()?;
 
     let mut builder = TrayIconBuilder::with_id("deskport-tray")
-        .tooltip("DeskPort")
+        .tooltip("Airlock")
         .menu(&menu);
     if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
@@ -442,7 +442,7 @@ pub fn run() {
                 window.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         // Closing the window keeps the MCP server and tunnel
-                        // alive in the tray; only "退出 DeskPort" quits.
+                        // alive in the tray; only "退出 Airlock" quits.
                         api.prevent_close();
                         let _ = window_handle.hide();
                     }
@@ -474,7 +474,7 @@ pub fn run() {
 
     let app = builder
         .build(tauri::generate_context!())
-        .expect("failed to initialize DeskPort");
+        .expect("failed to initialize Airlock");
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {

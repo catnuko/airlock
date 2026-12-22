@@ -24,7 +24,7 @@ const RELEASES_URL: &str = "https://github.com/catnuko/airlock/releases";
 const ALLOWED_DOWNLOAD_PREFIX: &str =
     "https://github.com/catnuko/airlock/releases/download/";
 const ALLOWED_PAGE_PREFIX: &str = "https://github.com/catnuko/airlock/";
-const USER_AGENT: &str = concat!("DeskPort/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("Airlock/", env!("CARGO_PKG_VERSION"));
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 const MIN_UPDATE_BYTES: u64 = 64 * 1024;
 

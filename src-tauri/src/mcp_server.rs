@@ -38,7 +38,7 @@ const SCOPE: &str = "mcp:tools";
 const MCP_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
 
-const INSTRUCTIONS: &str = "You are connected to the user's machine through DeskPort, a local MCP bridge. \
+const INSTRUCTIONS: &str = "You are connected to the user's machine through Airlock, a local MCP bridge. \
 Use list_workspaces to discover the allowed folders. \
 Prefer list_files(depth=2) to inspect a project in one call, search_files instead of spawning grep/find, \
 and read_files / write_files / edit_files to batch multiple files in a single round-trip. \
@@ -164,7 +164,7 @@ async fn dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
             StatusCode::OK,
             &json!({
                 "status": "ok",
-                "service": "DeskPort",
+                "service": "Airlock",
                 "version": VERSION,
                 "mcp_endpoint": format!("{base}/mcp"),
             }),
@@ -176,7 +176,7 @@ async fn dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
                 StatusCode::OK,
                 &json!({
                     "resource": format!("{base}/mcp"),
-                    "resource_name": "DeskPort",
+                    "resource_name": "Airlock",
                     "authorization_servers": [base.clone()],
                     "bearer_methods_supported": ["header"],
                     "scopes_supported": [SCOPE],
@@ -595,7 +595,7 @@ fn render_authorize_page(page: &AuthorizePage<'_>) -> String {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<title>DeskPort · 授权连接</title>
+<title>Airlock · 授权连接</title>
 <style>
   :root {{
     color-scheme: dark light;
@@ -751,7 +751,7 @@ fn render_authorize_page(page: &AuthorizePage<'_>) -> String {
           <rect x="8.1" y="8.1" width="7.8" height="7.8" rx="2.1" fill="#10B981"/>
         </svg>
       </div>
-      <div class="eyebrow">DeskPort</div>
+      <div class="eyebrow">Airlock</div>
       <h1>允许 <span>{client_name}</span> 连接？</h1>
       <p class="sub">授权后可访问开放工作区中的文件与 Shell 工具</p>
     </div>
@@ -788,7 +788,7 @@ fn render_authorize_page(page: &AuthorizePage<'_>) -> String {
       <button type="submit" name="decision" value="approve" class="approve">允许连接</button>
     </form>
 
-    <footer>仅授权给信任的应用 · 可随时在 DeskPort 吊销 · v{version}</footer>
+    <footer>仅授权给信任的应用 · 可随时在 Airlock 吊销 · v{version}</footer>
   </main>
 </body>
 </html>"##,
@@ -1434,8 +1434,8 @@ fn handle_rpc(state: &AppState, message: &Value) -> Option<Value> {
                 "protocolVersion": protocol_version,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": {
-                    "name": "DeskPort",
-                    "title": "DeskPort",
+                    "name": "Airlock",
+                    "title": "Airlock",
                     "version": VERSION,
                 },
                 "instructions": INSTRUCTIONS,
@@ -1623,7 +1623,7 @@ mod tests {
         let (_dir, state) = state();
         let root = send(&state, "GET", "/", "", "", &[]).await;
         assert_eq!(root.status, StatusCode::OK);
-        assert_eq!(root.json()["service"], "DeskPort");
+        assert_eq!(root.json()["service"], "Airlock");
         assert_eq!(root.json()["version"], VERSION);
         assert!(root.json()["mcp_endpoint"]
             .as_str()
@@ -1640,7 +1640,7 @@ mod tests {
         )
         .await;
         assert_eq!(resource.status, StatusCode::OK);
-        assert_eq!(resource.json()["resource_name"], "DeskPort");
+        assert_eq!(resource.json()["resource_name"], "Airlock");
         assert_eq!(resource.json()["scopes_supported"][0], "mcp:tools");
 
         let nested = send(
@@ -1921,7 +1921,7 @@ mod tests {
         assert_eq!(init.status, StatusCode::OK);
         assert_eq!(init.json()["result"]["protocolVersion"], "2025-06-18");
         assert!(init.json()["result"]["capabilities"]["tools"].is_object());
-        assert_eq!(init.json()["result"]["serverInfo"]["name"], "DeskPort");
+        assert_eq!(init.json()["result"]["serverInfo"]["name"], "Airlock");
 
         let notified = json_call(
             &state,
@@ -2131,7 +2131,7 @@ mod tests {
         .await
         .unwrap()
         .expect("root request");
-        assert!(root.contains("\"service\":\"DeskPort\""), "{root}");
+        assert!(root.contains("\"service\":\"Airlock\""), "{root}");
 
         let mcp_url = format!("http://127.0.0.1:{port}/mcp");
         let ping = tokio::task::spawn_blocking(move || {

@@ -113,7 +113,7 @@ npm run build        # 产出安装包（tauri build）
 
 ```bash
 # Claude Code（CLI）
-claude mcp add --transport http deskport http://127.0.0.1:3334/mcp
+claude mcp add --transport http airlock http://127.0.0.1:3334/mcp
 ```
 
 Claude Desktop / claude.ai 的自定义连接器（Connectors）中粘贴远端 `https://.../mcp` 地址即可，
@@ -130,7 +130,7 @@ Claude Desktop / claude.ai 的自定义连接器（Connectors）中粘贴远端 
 // ~/.cursor/mcp.json  （Windows: %USERPROFILE%\.cursor\mcp.json）
 {
   "mcpServers": {
-    "deskport": {
+    "airlock": {
       "url": "http://127.0.0.1:3334/mcp"
     }
   }

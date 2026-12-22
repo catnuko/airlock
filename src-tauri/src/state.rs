@@ -783,6 +783,8 @@ mod tests {
         assert_eq!(
             keys(&value["config"]),
             vec![
+                "authEnabled",
+                "autoStart",
                 "defaultShell",
                 "defaultTimeoutSec",
                 "defaultWorkspace",

@@ -1,4 +1,4 @@
-//! Independent QA acceptance suite for DeskPort v1.0.
+//! Independent QA acceptance suite for Airlock v1.0.
 //!
 //! These tests live outside the library crate and re-include the production
 //! modules so the public IPC surface stays untouched. Every test is prefixed
@@ -15,6 +15,8 @@
 
 #![allow(dead_code)]
 
+#[path = "../src/audit.rs"]
+mod audit;
 #[path = "../src/config.rs"]
 mod config;
 #[path = "../src/db.rs"]
@@ -401,7 +403,7 @@ async fn qa_oauth_discovery_documents_are_rfc_compliant() {
     assert_eq!(resource.status, StatusCode::OK);
     let body = resource.json();
     assert_eq!(body["resource"], "http://127.0.0.1:3334/mcp");
-    assert_eq!(body["resource_name"], "DeskPort");
+    assert_eq!(body["resource_name"], "Airlock");
     assert_eq!(body["authorization_servers"][0], "http://127.0.0.1:3334");
     assert_eq!(body["bearer_methods_supported"][0], "header");
     assert_eq!(body["scopes_supported"][0], "mcp:tools");
@@ -792,7 +794,7 @@ async fn qa_mcp_initialize_notifications_ping_and_exact_tool_list() {
     let result = init.json();
     assert_eq!(result["result"]["protocolVersion"], "2025-06-18");
     assert!(result["result"]["capabilities"]["tools"].is_object());
-    assert_eq!(result["result"]["serverInfo"]["name"], "DeskPort");
+    assert_eq!(result["result"]["serverInfo"]["name"], "Airlock");
     assert_eq!(result["result"]["serverInfo"]["version"], config::VERSION);
     assert!(result["result"]["instructions"]
         .as_str()

@@ -14,7 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-const USER_AGENT: &str = concat!("DeskPort/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("Airlock/", env!("CARGO_PKG_VERSION"));
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
