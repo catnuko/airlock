@@ -3,6 +3,7 @@
 //! All snapshot fields are camelCase because this is the exact JSON the
 //! Track B frontend consumes; keep it in sync with the construction sheet.
 
+use crate::audit::AuditLog;
 use crate::config::{self, secret_preview, ServerConfig, TunnelConfig, TunnelMode};
 use crate::db::{ClientRecord, OAuthDb, TokenRecord};
 use crate::tools::TOOL_NAMES;
@@ -66,6 +67,7 @@ impl TunnelRuntime {
 
 pub struct AppState {
     pub data_dir: PathBuf,
+    pub audit: AuditLog,
     pub db: OAuthDb,
     config: Mutex<ServerConfig>,
     tunnel_config: Mutex<TunnelConfig>,
@@ -93,9 +95,11 @@ impl AppState {
             config::save_tunnel_config(&data_dir, &tunnel_config)?;
         }
         let db = OAuthDb::open(&config::db_path(&data_dir))?;
+        let audit = AuditLog::open(&data_dir)?;
 
         let state = Arc::new(Self {
             data_dir,
+            audit,
             db,
             config: Mutex::new(config.clone()),
             tunnel_config: Mutex::new(tunnel_config.clone()),

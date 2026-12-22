@@ -1,5 +1,6 @@
 //! Airlock application shell: window, tray, cleanup and the IPC commands.
 
+mod audit;
 mod config;
 mod db;
 mod mcp_server;

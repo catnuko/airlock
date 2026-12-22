@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -97,6 +98,20 @@ async fn dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
     }
 
     let headers = request.headers().clone();
+    let header_str = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let audit_ua = header_str("user-agent");
+    let audit_cf_ip = header_str("cf-connecting-ip");
+    let audit_cf_country = header_str("cf-ipcountry");
+    let audit_cf_ray = header_str("cf-ray");
+    let audit_remote_ip = header_str("x-forwarded-for");
+    let audit_session = header_str("mcp-session-id");
+    let audit_len = header_str("content-length");
     let body = if method == Method::POST {
         match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
             Ok(bytes) => bytes.to_vec(),
@@ -111,6 +126,38 @@ async fn dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
     } else {
         Vec::new()
     };
+
+    // Best-effort access log: parse the JSON-RPC method/tool when present.
+    let (audit_mcp_method, audit_mcp_tool) = if !body.is_empty() {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(value) => {
+                let m = value.get("method").and_then(Value::as_str).map(str::to_string);
+                let t = value
+                    .get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|_| m.as_deref() == Some("tools/call"))
+                    .map(str::to_string);
+                (m, t)
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    state.audit.access(
+        method.as_str(),
+        &path,
+        &audit_remote_ip,
+        &audit_cf_ip,
+        &audit_cf_country,
+        &audit_cf_ray,
+        &audit_ua,
+        if audit_session.is_empty() { None } else { Some(&audit_session) },
+        audit_mcp_method.as_deref(),
+        audit_mcp_tool.as_deref(),
+        &audit_len,
+    );
 
     match (method.as_str(), normalized_path) {
         ("GET", "/") => json_response(
@@ -1411,8 +1458,25 @@ fn handle_rpc(state: &AppState, message: &Value) -> Option<Value> {
                 Err((-32602, format!("Unknown tool: {name}")))
             } else {
                 state.push_server_log(format!("MCP tools/call {name}"));
+                let started = Instant::now();
                 let config: ServerConfig = state.config();
                 let result = tools::call(&config, name, &arguments);
+                let duration = started.elapsed().as_millis();
+                let ok = !result.is_error;
+                state.audit.operation(
+                    name,
+                    &arguments,
+                    ok,
+                    duration,
+                    if ok { None } else { Some(result.text.as_str()) },
+                    &result.text,
+                );
+                if name == "bash" {
+                    let command = arguments.get("command").and_then(Value::as_str).unwrap_or("");
+                    let cwd = arguments.get("cwd").and_then(Value::as_str).unwrap_or("");
+                    let (exit_code, stdout_len) = parse_shell_result(&result.text);
+                    state.audit.shell(command, cwd, ok, exit_code, stdout_len, duration);
+                }
                 Ok(json!({
                     "content": [{ "type": "text", "text": result.text }],
                     "isError": result.is_error,
@@ -1425,6 +1489,21 @@ fn handle_rpc(state: &AppState, message: &Value) -> Option<Value> {
     match result {
         Ok(result) => Some(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
         Err((code, message)) => Some(rpc_error(id, code, &message)),
+    }
+}
+
+fn parse_shell_result(text: &str) -> (i32, usize) {
+    match serde_json::from_str::<Value>(text) {
+        Ok(value) => {
+            let code = value.get("exitCode").and_then(Value::as_i64).unwrap_or(-1) as i32;
+            let stdout_len = value
+                .get("stdout")
+                .and_then(Value::as_str)
+                .map(str::len)
+                .unwrap_or(0);
+            (code, stdout_len)
+        }
+        Err(_) => (-1, 0),
     }
 }
 
