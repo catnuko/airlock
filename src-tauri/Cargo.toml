@@ -1,6 +1,6 @@
 [package]
 name = "airlock"
-version = "0.2.0"
+version = "0.2.1"
 description = "Local MCP bridge with optional OAuth 2.1, workspace allow-listing and tunnels"
 authors = ["catnuko", "DeskPort Contributors"]
 license = "LicenseRef-MITNC-1.0"
