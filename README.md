@@ -12,7 +12,7 @@
 ## 简介 · What is Airlock
 
 **Airlock** 是一个极简的跨平台桌面应用（Tauri v2 + Rust）。它在 `127.0.0.1:3334` 上启动内置的
-MCP Streamable HTTP 服务，把选定的本机工作区（文件夹）以 **11 个文件 / Shell 工具**的形式
+MCP Streamable HTTP 服务，把选定的本机工作区（文件夹）以 **单个 bash Shell 工具**的形式
 暴露给你信任的 AI 客户端 —— Claude、ChatGPT、Cursor 等。
 
 - **零运行时依赖**：没有 Node.js，没有后台守护进程，只有一个二进制
@@ -23,7 +23,7 @@ MCP Streamable HTTP 服务，把选定的本机工作区（文件夹）以 **11 
 
 **Airlock** is a minimal cross-platform desktop app (Tauri v2 + Rust) that runs a built-in
 MCP Streamable HTTP server on `127.0.0.1:3334`. It exposes the workspaces (folders) you choose
-through **11 file & shell tools** to the AI clients you trust — no Node.js runtime, one binary.
+through a **single bash shell tool** to the AI clients you trust — no Node.js runtime, one binary.
 
 ---
 
@@ -46,12 +46,13 @@ through **11 file & shell tools** to the AI clients you trust — no Node.js run
 
 | | |
 | :--- | :--- |
-| 🧩 **11 个跨平台 MCP 工具** | `list_workspaces` `list_files` `search_files` `read_file` `read_files` `write_file` `write_files` `edit_file` `edit_files` `delete_file` `bash` |
+| 🐚 **单个跨平台 MCP 工具** | `bash` —— 执行 Shell 命令，`workspace` / `cwd` 受工作区白名单约束 |
 | 🔐 **OAuth 2.1 + PKCE** | 动态客户端注册（RFC 7591）、RFC 8414 / RFC 9728 自动发现、`S256` 与 `plain`、refresh token、单条或全部吊销 |
 | 🛡 **路径白名单** | 词法规范化 + `canonicalize` 消解符号链接后再比对，Windows 忽略大小写；`../` 与越界绝对路径直接 `Access denied` |
 | 🐚 **跨平台 Shell** | Windows 自动探测 Git Bash → PowerShell，`CREATE_NO_WINDOW` + 进程树超时清理；macOS/Linux 使用 `$SHELL` 与独立进程组 |
 | 🌐 **隧道** | Cloudflare Quick（零配置）/ Named（Token + 固定域名）/ ngrok；日志自动把 Token 脱敏为 `***` |
 | 🖥 **系统托盘** | 显示窗口、复制 MCP URL、启动/停止全部、检查更新、退出；关闭窗口仅隐藏 |
+| 🚀 **启动设置** | 开机启动（登录后自动启动程序并运行服务与隧道）；默认启动隧道（打开应用即按当前默认隧道模式启动，默认开启） |
 | 🎨 **原生授权页** | 与主程序一致的 Linear 风格深浅自适应授权界面，所有动态内容 HTML 转义 |
 | 🔄 **应用内更新** | 自动检测 GitHub Releases 新版本，支持安装版与免安装版进度条一键升级 |
 
@@ -61,7 +62,7 @@ through **11 file & shell tools** to the AI clients you trust — no Node.js run
 
 ### 从 Release 安装
 
-> 最新版本 **v0.2.0**：Windows / macOS（Apple Silicon 与 Intel）/ Linux，共 9 个安装包。
+> 最新版本 **v0.2.1**：Windows x64 / macOS Apple Silicon（aarch64）。
 > 也可以直接用下面的源码构建。
 
 发版后从 [Releases](https://github.com/catnuko/airlock/releases) 下载。两种形态都提供：
@@ -70,17 +71,15 @@ through **11 file & shell tools** to the AI clients you trust — no Node.js run
 
 | 平台 | 文件 | 用法 |
 | :--- | :--- | :--- |
-| **Windows 10/11 (x64)** | `deskport_windows_x64.exe` | 双击直接运行（依赖系统自带 WebView2，Win10/11 一般已预装） |
-| **macOS** | `deskport_darwin_aarch64` / `deskport_darwin_x64` | `chmod +x` 后运行；首次打开需右键「打开」绕过 Gatekeeper |
-| **Linux (x64)** | `deskport_linux_x64` | `chmod +x` 后运行，需要系统已装 `webkit2gtk-4.1` 等运行库 |
+| **Windows 10/11 (x64)** | `airlock_windows_x64.exe` | 双击直接运行（依赖系统自带 WebView2，Win10/11 一般已预装） |
+| **macOS Apple Silicon** | `airlock_darwin_aarch64` | `chmod +x` 后运行；首次打开需右键「打开」绕过 Gatekeeper |
 
 **安装包 · Installer**
 
 | 平台 | 产物 |
 | :--- | :--- |
 | **Windows 10/11 (x64)** | `.msi`（WiX）或 `.exe`（NSIS） |
-| **macOS 11+** | `.dmg`（Apple Silicon `aarch64` / Intel `x64`） |
-| **Linux (x64)** | `.AppImage` / `.deb` / `.rpm` |
+| **macOS 11+ Apple Silicon** | `.dmg`（`aarch64`） |
 
 > 两者共用同一份数据目录，换成免安装版不会丢配置。macOS 若提示未签名，可在「系统设置 → 隐私与安全性」中选择「仍要打开」。
 
@@ -153,11 +152,11 @@ airlock/
 │  │  ├─ config.rs             配置、工作区白名单、路径规范化
 │  │  ├─ db.rs                 SQLite（OAuth 客户端 / 授权码 / 令牌）
 │  │  ├─ state.rs              运行状态、快照（IPC 契约）
-│  │  ├─ tools.rs              11 个文件 / Shell 工具
+│  │  ├─ tools.rs              路径白名单 + bash 工具
 │  │  ├─ mcp_server.rs         MCP Streamable HTTP + OAuth 2.1 端点
 │  │  ├─ tunnel.rs             Cloudflare / ngrok 隧道与日志脱敏
 │  │  └─ updater.rs            GitHub Releases 检查更新与自动升级
-│  ├─ tests/qa_boundary.rs     71 项边界验收（复刻生产模块，不动业务代码）
+│  ├─ tests/qa_boundary.rs     75 项边界验收（复刻生产模块，不动业务代码）
 │  ├─ icons/                   图标（ico / icns / png）
 │  └─ tauri.conf.json          窗口、打包与标识符
 ├─ ui/                         前端静态页（index.html / app.js / styles.css）
@@ -171,14 +170,14 @@ airlock/
 
 ```bash
 cd src-tauri
-cargo test                 # 122 项：51 项 lib 单元测试 + 71 项边界验收
+cargo test                 # 135 项：60 项 lib 单元测试 + 75 项边界验收
 cargo clippy --all-targets
 cargo fmt --check
 ```
 
 边界验收覆盖：工作区白名单的 `../` 穿越、前缀伪造、Windows 大小写与分隔符变体；OAuth 2.1
 完整流程（发现、注册、授权页 XSS 转义、`javascript:` 拦截、PKCE 失败、授权码重放、refresh、吊销）；
-MCP 协议与 11 个工具、批量请求、未知方法错误码；隧道日志不泄露明文密钥；配置损坏时的安全回退。
+MCP 协议与 `bash` 工具、批量请求、未知方法错误码；隧道日志不泄露明文密钥；配置损坏时的安全回退。
 
 ---
 
@@ -193,7 +192,7 @@ MCP 协议与 11 个工具、批量请求、未知方法错误码；隧道日志
 | macOS Intel | `macos-latest` | `x86_64-apple-darwin` |
 | Linux x64 | `ubuntu-22.04` | `.AppImage` + `.deb` |
 
-> **状态**：支持推送 `v*` 标签或手动 `workflow_dispatch` 自动构建并草稿发布四平台产物。
+> **状态**：推送 `v*` 标签或手动 `workflow_dispatch` 自动构建并**正式发布**四平台产物（非草稿），用户端启动时自动检测并提示升级。
 
 发版流程：
 

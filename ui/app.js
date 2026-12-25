@@ -50,19 +50,7 @@
   ];
   var IPC_ALLOWED = new Set(IPC_COMMANDS);
 
-  var TOOL_NAMES = [
-    "list_workspaces",
-    "list_files",
-    "search_files",
-    "read_file",
-    "read_files",
-    "write_file",
-    "write_files",
-    "edit_file",
-    "edit_files",
-    "delete_file",
-    "bash"
-  ];
+  var TOOL_NAMES = ["bash"];
 
   var SHELLS = ["auto", "bash", "powershell", "cmd", "zsh", "sh"];
 
@@ -129,7 +117,8 @@
         defaultTimeoutSec: 60,
         maxOutputChars: 20000,
         authEnabled: true,
-        autoStart: false
+        autoStart: false,
+        autoRun: true
       },
       tunnelConfig: {
         mode: "quick",
@@ -157,7 +146,7 @@
           "[09:41:03] listening on http://127.0.0.1:3334",
           "[09:41:03] MCP endpoint ready: /mcp",
           "[09:42:19] oauth: client registered (Claude Desktop)",
-          "[09:43:07] tools/list → 11 tools",
+          "[09:43:07] tools/list → 1 tool (bash)",
           "[09:44:52] bash: git status --short"
         ]
       },
@@ -636,7 +625,8 @@
       defaultTimeoutSec: Number(config.defaultTimeoutSec),
       maxOutputChars: Number(config.maxOutputChars),
       authEnabled: config.authEnabled !== false,
-      autoStart: Boolean(config.autoStart)
+      autoStart: Boolean(config.autoStart),
+      autoRun: config.autoRun !== false
     };
     if (overrides) {
       Object.keys(overrides).forEach(function (key) {
@@ -1314,6 +1304,69 @@
       "/>" +
       '<span class="track"></span>' +
       "</label>" +
+      "</div>" +
+      renderStartupSettings(snapshot)
+    );
+  }
+
+  function renderStartupSettings(snapshot) {
+    var autoStartOn = Boolean(snapshot.config.autoStart);
+    var autoRunOn = snapshot.config.autoRun !== false;
+    var defaultTunnel = modeLabel(snapshot.tunnelConfig.mode);
+    return (
+      '<div class="section-head">' +
+      '<span class="section-title">启动设置</span>' +
+      '<span class="section-note">默认隧道：' +
+      esc(defaultTunnel) +
+      "</span>" +
+      "</div>" +
+      '<div class="safety">' +
+      '<span class="safety-icon">' +
+      icon("play") +
+      "</span>" +
+      '<div class="safety-body">' +
+      '<div class="safety-title">开机启动 <span class="badge ' +
+      (autoStartOn ? "badge-green" : "") +
+      '">' +
+      (autoStartOn ? "已开启" : "已关闭") +
+      "</span></div>" +
+      '<p class="safety-desc">登录系统后自动启动 Airlock，并运行 MCP 服务与默认隧道（' +
+      esc(defaultTunnel) +
+      "）。</p>" +
+      "</div>" +
+      '<label class="switch" title="' +
+      (autoStartOn ? "关闭开机启动" : "开启开机启动") +
+      '">' +
+      '<input type="checkbox" data-change="autostart" aria-label="开机启动" ' +
+      (autoStartOn ? "checked " : "") +
+      (ui.busy ? "disabled " : "") +
+      "/>" +
+      '<span class="track"></span>' +
+      "</label>" +
+      "</div>" +
+      '<div class="safety">' +
+      '<span class="safety-icon">' +
+      icon("link") +
+      "</span>" +
+      '<div class="safety-body">' +
+      '<div class="safety-title">默认启动隧道 <span class="badge ' +
+      (autoRunOn ? "badge-green" : "") +
+      '">' +
+      (autoRunOn ? "已开启" : "已关闭") +
+      "</span></div>" +
+      '<p class="safety-desc">打开 Airlock 时自动启动 MCP 服务与默认隧道（' +
+      esc(defaultTunnel) +
+      "），等同自动执行一次「一键启动」。</p>" +
+      "</div>" +
+      '<label class="switch" title="' +
+      (autoRunOn ? "关闭默认启动隧道" : "开启默认启动隧道") +
+      '">' +
+      '<input type="checkbox" data-change="autorun" aria-label="默认启动隧道" ' +
+      (autoRunOn ? "checked " : "") +
+      (ui.busy ? "disabled " : "") +
+      "/>" +
+      '<span class="track"></span>' +
+      "</label>" +
       "</div>"
     );
   }
@@ -1573,28 +1626,6 @@
       '">' +
       '<input type="checkbox" data-change="auth" aria-label="启用 OAuth 认证" ' +
       (snapshot.config.authEnabled !== false ? "checked " : "") +
-      (ui.busy ? "disabled " : "") +
-      "/>" +
-      '<span class="track"></span>' +
-      "</label>" +
-      "</div>" +
-      '<div class="safety">' +
-      '<span class="safety-icon">' +
-      icon("check") +
-      "</span>" +
-      '<div class="safety-body">' +
-      '<div class="safety-title">开机自启动 <span class="badge ' +
-      (snapshot.config.autoStart ? "badge-green" : "") +
-      '">' +
-      (snapshot.config.autoStart ? "已开启" : "已关闭") +
-      "</span></div>" +
-      '<p class="safety-desc">登录 Windows 后自动在后台启动服务与隧道。</p>' +
-      "</div>" +
-      '<label class="switch" title="' +
-      (snapshot.config.autoStart ? "关闭开机自启" : "开启开机自启") +
-      '">' +
-      '<input type="checkbox" data-change="autostart" aria-label="开机自启动" ' +
-      (snapshot.config.autoStart ? "checked " : "") +
       (ui.busy ? "disabled " : "") +
       "/>" +
       '<span class="track"></span>' +
@@ -2162,7 +2193,19 @@
     if (ui.busy) return;
     await persistConfig(
       configFromSnapshot({ autoStart: Boolean(checked) }),
-      checked ? "开机自启动已开启" : "开机自启动已关闭"
+      checked ? "开机启动已开启" : "开机启动已关闭"
+    );
+  }
+
+  async function toggleAutoRun(checked) {
+    if (!ensureInteractive()) {
+      renderAll({ force: true });
+      return;
+    }
+    if (ui.busy) return;
+    await persistConfig(
+      configFromSnapshot({ autoRun: Boolean(checked) }),
+      checked ? "默认启动隧道已开启" : "默认启动隧道已关闭"
     );
   }
 
@@ -2627,6 +2670,10 @@
       }
       if (target.matches('[data-change="autostart"]')) {
         toggleAutoStart(target.checked);
+        return;
+      }
+      if (target.matches('[data-change="autorun"]')) {
+        toggleAutoRun(target.checked);
       }
     });
 

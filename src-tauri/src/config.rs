@@ -85,6 +85,9 @@ pub struct ServerConfig {
     /// Register the app to launch at OS login.
     #[serde(default)]
     pub auto_start: bool,
+    /// Start the MCP server and tunnel automatically when the app opens.
+    #[serde(default = "default_true")]
+    pub auto_run: bool,
 }
 
 impl Default for ServerConfig {
@@ -103,6 +106,7 @@ impl Default for ServerConfig {
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
             auth_enabled: true,
             auto_start: false,
+            auto_run: true,
         }
     }
 }
@@ -532,6 +536,8 @@ mod tests {
         assert_eq!(cfg.workspaces[0].id, "default");
         assert!(!cfg.workspaces[0].path.is_empty());
         assert_eq!(cfg.default_workspace, "default");
+        assert!(!cfg.auto_start);
+        assert!(cfg.auto_run);
     }
 
     #[test]
@@ -562,6 +568,7 @@ mod tests {
             max_output_chars: 1,
             auth_enabled: true,
             auto_start: false,
+            auto_run: false,
         };
         cfg.normalize();
         assert_eq!(cfg.port, DEFAULT_PORT);
@@ -701,6 +708,9 @@ mod tests {
         assert_eq!(cfg.workspaces[0].name, "Work");
         assert_eq!(cfg.workspaces[1].id, "docs");
         assert_eq!(cfg.workspaces[1].path, "/tmp/docs");
+        // Older config.json without the new fields defaults to auto-run on, autostart off.
+        assert!(!cfg.auto_start);
+        assert!(cfg.auto_run);
     }
 
     #[test]

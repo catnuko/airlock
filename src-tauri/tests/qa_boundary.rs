@@ -9,7 +9,7 @@
 //! 1. workspace allow-list traversal / prefix spoof / case variants
 //! 2. OAuth 2.1 + PKCE discovery, registration, consent XSS, redirect
 //!    validation, PKCE failure, replay, refresh and revocation
-//! 3. MCP Streamable HTTP auth, protocol flow, all 11 tools, batch, errors
+//! 3. MCP Streamable HTTP auth, protocol flow, the bash tool, batch, errors
 //! 4. tunnel log secret redaction
 //! 5. corrupt/missing config safe fallback
 
@@ -342,34 +342,43 @@ fn qa_tools_path_guard_end_to_end() {
     let f = fixture();
     let cfg = cfg_for(&f);
 
-    let denied = tools::call(&cfg, "read_file", &json!({"filePath": "../outside.txt"}));
+    let denied = tools::call(
+        &cfg,
+        "bash",
+        &json!({"command": "pwd", "cwd": "../outside.txt"}),
+    );
     assert!(denied.is_error, "{}", denied.text);
     assert!(denied.text.contains("Access denied"), "{}", denied.text);
 
     let denied_abs = tools::call(
         &cfg,
-        "read_file",
-        &json!({"filePath": f.outside_file.to_string_lossy()}),
+        "bash",
+        &json!({"command": "pwd", "cwd": f.outside_file.to_string_lossy()}),
     );
     assert!(denied_abs.is_error, "{}", denied_abs.text);
+    assert!(denied_abs.text.contains("Access denied"), "{}", denied_abs.text);
 
     let denied_prefix = tools::call(
         &cfg,
-        "read_file",
-        &json!({"filePath": f.evil_file.to_string_lossy()}),
+        "bash",
+        &json!({"command": "pwd", "cwd": f.evil_file.to_string_lossy()}),
     );
     assert!(denied_prefix.is_error, "{}", denied_prefix.text);
+    assert!(denied_prefix.text.contains("Access denied"), "{}", denied_prefix.text);
 
-    // Legit sub path still works end-to-end.
-    let written = tools::call(
+    // Legit workspace still works end-to-end through bash.
+    let ran = tools::call(
         &cfg,
-        "write_file",
-        &json!({"filePath": "nested/inside.txt", "content": "inside only"}),
+        "bash",
+        &json!({"command": "echo inside-only"}),
     );
-    assert!(!written.is_error, "{}", written.text);
-    let read = tools::call(&cfg, "read_file", &json!({"filePath": "nested/inside.txt"}));
-    assert!(!read.is_error, "{}", read.text);
-    assert!(read.text.contains("inside only"));
+    assert!(!ran.is_error, "{}", ran.text);
+    assert!(ran.text.contains("inside-only"), "{}", ran.text);
+
+    // Only bash remains exposed.
+    let removed = tools::call(&cfg, "read_file", &json!({"filePath": "../outside.txt"}));
+    assert!(removed.is_error, "{}", removed.text);
+    assert!(removed.text.contains("Unknown tool"), "{}", removed.text);
 }
 
 #[test]
@@ -799,7 +808,7 @@ async fn qa_mcp_initialize_notifications_ping_and_exact_tool_list() {
     assert!(result["result"]["instructions"]
         .as_str()
         .unwrap()
-        .contains("list_workspaces"));
+        .contains("bash"));
 
     let notification = rpc(
         &state,
@@ -827,24 +836,9 @@ async fn qa_mcp_initialize_notifications_ping_and_exact_tool_list() {
     .await;
     assert_eq!(list.status, StatusCode::OK);
     let tools = list.json()["result"]["tools"].as_array().unwrap().clone();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 1);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(
-        names,
-        vec![
-            "list_workspaces",
-            "list_files",
-            "search_files",
-            "read_file",
-            "read_files",
-            "write_file",
-            "write_files",
-            "edit_file",
-            "edit_files",
-            "delete_file",
-            "bash",
-        ]
-    );
+    assert_eq!(names, vec!["bash"]);
     for tool in &tools {
         assert!(tool["description"].is_string());
         assert_eq!(tool["inputSchema"]["type"], "object");
@@ -853,7 +847,7 @@ async fn qa_mcp_initialize_notifications_ping_and_exact_tool_list() {
 }
 
 #[tokio::test]
-async fn qa_mcp_tools_call_full_read_write_edit_search_delete_and_bash() {
+async fn qa_mcp_bash_tool_call_guards_and_removed_tools() {
     let f = fixture();
     let state = Arc::clone(&f.state);
     let token = "qa-tools-token";
@@ -871,47 +865,6 @@ async fn qa_mcp_tools_call_full_read_write_edit_search_delete_and_bash() {
         }
     };
 
-    let workspaces = call("list_workspaces", json!({})).await;
-    assert!(!tool_is_error(&workspaces), "{}", workspaces.body);
-    let text = tool_text(&workspaces);
-    assert!(text.contains("\"work\""), "{text}");
-    assert!(text.contains("Work"), "{text}");
-
-    let written = call(
-        "write_files",
-        json!({"files":[
-            {"filePath":"qa/a.txt","content":"alpha"},
-            {"filePath":"qa/b.txt","content":"beta"}
-        ]}),
-    )
-    .await;
-    assert!(!tool_is_error(&written), "{}", written.body);
-    assert!(tool_text(&written).contains("2/2"));
-
-    let read = call("read_files", json!({"filePaths":["qa/a.txt","qa/b.txt"]})).await;
-    assert!(!tool_is_error(&read), "{}", read.body);
-    assert!(tool_text(&read).contains("alpha"));
-    assert!(tool_text(&read).contains("beta"));
-
-    let edited = call(
-        "edit_files",
-        json!({"edits":[
-            {"filePath":"qa/a.txt","target":"alpha","replacement":"ALPHA"},
-            {"filePath":"qa/b.txt","target":"beta","replacement":"BETA"}
-        ]}),
-    )
-    .await;
-    assert!(!tool_is_error(&edited), "{}", edited.body);
-    assert!(tool_text(&edited).contains("2/2"));
-
-    let searched = call("search_files", json!({"query":"ALPHA"})).await;
-    assert!(!tool_is_error(&searched), "{}", searched.body);
-    assert!(tool_text(&searched).contains("qa/a.txt"));
-
-    let listed = call("list_files", json!({"dirPath":"qa","depth":2})).await;
-    assert!(!tool_is_error(&listed), "{}", listed.body);
-    assert!(tool_text(&listed).contains("a.txt"));
-
     let bash = call("bash", json!({"command":"echo deskport-qa-bash-ok"})).await;
     assert!(!tool_is_error(&bash), "{}", bash.body);
     assert!(tool_text(&bash).contains("deskport-qa-bash-ok"));
@@ -928,14 +881,14 @@ async fn qa_mcp_tools_call_full_read_write_edit_search_delete_and_bash() {
         timed_out.body
     );
 
-    let deleted = call("delete_file", json!({"filePath":"qa/a.txt"})).await;
-    assert!(!tool_is_error(&deleted), "{}", deleted.body);
-    assert!(!f.ws.join("qa/a.txt").exists());
-
     // Allow-list is enforced through the MCP layer too.
-    let denied = call("read_file", json!({"filePath":"../outside.txt"})).await;
+    let denied = call("bash", json!({"command":"pwd","cwd":"../outside.txt"})).await;
     assert!(tool_is_error(&denied), "{}", denied.body);
     assert!(tool_text(&denied).contains("Access denied"));
+
+    // Removed tools are rejected as unknown.
+    let removed = call("read_file", json!({"filePath":"a.txt"})).await;
+    assert_eq!(removed.json()["error"]["code"], -32602);
 }
 
 #[tokio::test]
@@ -967,7 +920,7 @@ async fn qa_mcp_batch_unknown_method_and_parse_error() {
         .contains("resources/list"));
     assert_eq!(
         responses[2]["result"]["tools"].as_array().unwrap().len(),
-        11
+        1
     );
 
     let invalid = send(
@@ -1161,5 +1114,5 @@ fn qa_snapshot_exposes_the_camel_case_frontend_contract() {
         .is_some());
     assert!(value["binaries"].get("cloudflaredInstalled").is_some());
     assert!(value["oauth"].get("activeTokenCount").is_some());
-    assert_eq!(value["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(value["tools"].as_array().unwrap().len(), 1);
 }

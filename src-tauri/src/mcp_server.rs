@@ -39,9 +39,7 @@ const MCP_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-1
 const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
 
 const INSTRUCTIONS: &str = "You are connected to the user's machine through Airlock, a local MCP bridge. \
-Use list_workspaces to discover the allowed folders. \
-Prefer list_files(depth=2) to inspect a project in one call, search_files instead of spawning grep/find, \
-and read_files / write_files / edit_files to batch multiple files in a single round-trip. \
+Use the bash tool to run shell commands inside the allowed workspaces; pass `workspace` / `cwd` to pick a directory. \
 Chain related shell commands with && in one bash call. Only touch paths inside the allowed workspaces.";
 
 // ---------------------------------------------------------------------------
@@ -769,7 +767,7 @@ fn render_authorize_page(page: &AuthorizePage<'_>) -> String {
     <details class="details">
       <summary>
         <span>连接详情</span>
-        <span class="summary-right">11 个工具 <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9.5 6 6 6-6"/></svg></span>
+        <span class="summary-right">1 个工具 <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9.5 6 6 6-6"/></svg></span>
       </summary>
       <div class="details-body">
         <div class="kv"><span>客户端 ID</span><code>{client_id}</code></div>
@@ -1902,7 +1900,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_initializes_lists_eleven_tools_and_calls_them() {
+    async fn mcp_initializes_lists_only_bash_tool_and_calls_it() {
         let (_dir, state) = state();
         let token = seed_token(&state);
 
@@ -1942,7 +1940,7 @@ mod tests {
         .await;
         let tools_json = list.json();
         let tools = tools_json["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 1);
         for tool in tools {
             assert!(tool["description"].is_string());
             assert_eq!(tool["inputSchema"]["type"], "object");
@@ -1953,47 +1951,28 @@ mod tests {
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, tools::TOOL_NAMES.to_vec());
+        assert_eq!(names, vec!["bash"]);
 
         let called = json_call(
             &state,
             "/mcp",
-            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_workspaces", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "bash", "arguments": {"command": "echo mcp-bash-ok"}}}),
             Some(&token),
         )
         .await;
-        let text = called.json()["result"]["content"][0]["text"]
+        let result = called.json();
+        assert_eq!(result["result"]["isError"], false);
+        let text = result["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .to_string();
-        assert!(text.contains("defaultWorkspace"));
-        assert!(text.contains("Work"));
-
-        let write = json_call(
-            &state,
-            "/mcp",
-            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "write_files", "arguments": {"files": [{"filePath": "note.txt", "content": "hello mcp"}]}}}),
-            Some(&token),
-        )
-        .await;
-        assert_eq!(write.json()["result"]["isError"], false);
-
-        let read = json_call(
-            &state,
-            "/mcp",
-            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "read_files", "arguments": {"filePaths": ["note.txt"]}}}),
-            Some(&token),
-        )
-        .await;
-        let text = read.json()["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(text.contains("hello mcp"));
+        assert!(text.contains("mcp-bash-ok"), "{text}");
+        assert!(text.contains("\"exitCode\": 0"), "{text}");
 
         let denied = json_call(
             &state,
             "/mcp",
-            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "read_file", "arguments": {"filePath": "../../outside.txt"}}}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "bash", "arguments": {"command": "pwd", "cwd": "../../outside.txt"}}}),
             Some(&token),
         )
         .await;

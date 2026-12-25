@@ -27,13 +27,6 @@ jobs:
             platform: macos-latest
             target: aarch64-apple-darwin
             args: "--target aarch64-apple-darwin"
-          - name: macOS Intel
-            platform: macos-latest
-            target: x86_64-apple-darwin
-            args: "--target x86_64-apple-darwin"
-          - name: Linux x64
-            platform: ubuntu-22.04
-            args: ""
 
     runs-on: ${{ matrix.platform }}
 
@@ -74,31 +67,29 @@ jobs:
       - name: Install Tauri CLI
         run: npm install
 
-      - name: Build and draft release
+      - name: Build and publish release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: "DeskPort v__VERSION__"
+          releaseName: "Airlock v__VERSION__"
           releaseBody: |
-            ## DeskPort v__VERSION__
+            ## Airlock v__VERSION__
 
-            Local MCP bridge for Windows, macOS and Linux — built-in OAuth 2.1/PKCE,
-            workspace allow-listing, 11 file/shell tools and one-click tunnels.
+            Local MCP bridge for Windows and macOS Apple Silicon — built-in OAuth 2.1/PKCE,
+            workspace allow-listing, a single bash tool and one-click tunnels.
 
             ### 免安装可执行文件（推荐）
-            - **Windows**：`deskport-*.exe` —— 解压后直接双击运行，无需安装（依赖系统自带 WebView2）
-            - **macOS**：`deskport` 可执行文件 —— `chmod +x` 后运行，首次打开需右键「打开」绕过 Gatekeeper
-            - **Linux**：`deskport` 可执行文件 —— 需系统已装 `webkit2gtk-4.1` 等 Tauri 运行库
+            - **Windows x64**：`airlock_windows_x64.exe` —— 解压后直接双击运行，无需安装（依赖系统自带 WebView2）
+            - **macOS Apple Silicon**：`airlock_darwin_aarch64` —— `chmod +x` 后运行，首次打开需右键「打开」绕过 Gatekeeper
 
             ### 安装包
-            - **Windows**: `.msi` (WiX) / `.exe` (NSIS)
-            - **macOS**: `.dmg` (Apple Silicon & Intel)
-            - **Linux**: `.AppImage` / `.deb` / `.rpm`
+            - **Windows x64**: `.msi` (WiX) / `.exe` (NSIS)
+            - **macOS Apple Silicon**: `.dmg` (aarch64)
 
             See the README for the 30-second Claude / ChatGPT / Cursor setup guide.
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
           uploadPlainBinary: true
           args: ${{ matrix.args }}

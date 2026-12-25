@@ -449,6 +449,16 @@ pub fn run() {
                 });
             }
 
+            let config = state.config();
+            if config.auto_run || config.auto_start {
+                let mode = state.tunnel_config().mode;
+                state.push_server_log(format!(
+                    "Auto-run enabled: starting MCP server and {} tunnel on launch",
+                    mode.as_str()
+                ));
+                start_all_inner(&state);
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

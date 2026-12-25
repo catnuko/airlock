@@ -236,7 +236,11 @@ pub fn select_asset<'a>(
                 l.ends_with("-setup.exe") && (l.contains("x64") || !l.contains("arm64"))
             };
             let is_msi = |n: &str| n.to_ascii_lowercase().ends_with(".msi");
-            let is_portable = |n: &str| n.eq_ignore_ascii_case("deskport_windows_x64.exe");
+            let is_portable = |n: &str| {
+                let l = n.to_ascii_lowercase();
+                l.ends_with("windows_x64.exe")
+                    && (l.starts_with("airlock_") || l.starts_with("deskport_"))
+            };
             match mode {
                 InstallMode::Installer => find(&is_setup)
                     .or_else(|| find(&is_msi))
@@ -247,9 +251,13 @@ pub fn select_asset<'a>(
         "macos" => {
             let arch_tag = if arch == "aarch64" { "aarch64" } else { "x64" };
             let dmg_suffix = format!("_{arch_tag}.dmg");
-            let portable_name = format!("deskport_darwin_{arch_tag}");
+            let portable_suffix = format!("darwin_{arch_tag}");
             let is_dmg = |n: &str| n.ends_with(&dmg_suffix);
-            let is_portable = |n: &str| n == portable_name;
+            let is_portable = |n: &str| {
+                let l = n.to_ascii_lowercase();
+                l.ends_with(&portable_suffix)
+                    && (l.starts_with("airlock_") || l.starts_with("deskport_"))
+            };
             match mode {
                 InstallMode::Dmg => find(&is_dmg).or_else(|| find(&is_portable)),
                 _ => find(&is_portable).or_else(|| find(&is_dmg)),
@@ -257,7 +265,11 @@ pub fn select_asset<'a>(
         }
         "linux" => {
             let is_appimage = |n: &str| n.ends_with(".AppImage");
-            let is_portable = |n: &str| n == "deskport_linux_x64";
+            let is_portable = |n: &str| {
+                let l = n.to_ascii_lowercase();
+                l.ends_with("linux_x64")
+                    && (l.starts_with("airlock_") || l.starts_with("deskport_"))
+            };
             let is_deb = |n: &str| n.ends_with(".deb");
             match mode {
                 InstallMode::AppImage => find(&is_appimage),
@@ -428,7 +440,9 @@ fn verify_binary_header(path: &Path, asset_name: &str) -> Result<(), String> {
         return Err("下载的 MSI 安装包校验失败".to_string());
     }
     if cfg!(target_os = "linux")
-        && (lower.ends_with(".appimage") || lower.starts_with("deskport_linux"))
+        && (lower.ends_with(".appimage")
+            || lower.starts_with("deskport_linux")
+            || lower.starts_with("airlock_linux"))
         && magic[..4] != [0x7F, b'E', b'L', b'F']
     {
         return Err("下载的 Linux 可执行文件校验失败".to_string());
@@ -911,6 +925,61 @@ mod tests {
                 .unwrap()
                 .name,
             "DeskPort_0.2.0_amd64.deb"
+        );
+    }
+
+    #[test]
+    fn asset_selection_supports_airlock_plain_binary_names() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "Airlock_0.2.0_x64-setup.exe".into(),
+                browser_download_url: "https://github.com/catnuko/airlock/releases/download/v0.2.0/Airlock_0.2.0_x64-setup.exe".into(),
+                size: 10_000_000,
+            },
+            ReleaseAsset {
+                name: "Airlock_0.2.0_x64_en-US.msi".into(),
+                browser_download_url: "https://github.com/catnuko/airlock/releases/download/v0.2.0/Airlock_0.2.0_x64_en-US.msi".into(),
+                size: 12_000_000,
+            },
+            ReleaseAsset {
+                name: "airlock_windows_x64.exe".into(),
+                browser_download_url: "https://github.com/catnuko/airlock/releases/download/v0.2.0/airlock_windows_x64.exe".into(),
+                size: 7_500_000,
+            },
+            ReleaseAsset {
+                name: "airlock_darwin_aarch64".into(),
+                browser_download_url: "https://github.com/catnuko/airlock/releases/download/v0.2.0/airlock_darwin_aarch64".into(),
+                size: 7_000_000,
+            },
+            ReleaseAsset {
+                name: "airlock_linux_x64".into(),
+                browser_download_url: "https://github.com/catnuko/airlock/releases/download/v0.2.0/airlock_linux_x64".into(),
+                size: 7_200_000,
+            },
+        ];
+        assert_eq!(
+            select_asset(&assets, "windows", "x86_64", InstallMode::Installer)
+                .unwrap()
+                .name,
+            "Airlock_0.2.0_x64-setup.exe"
+        );
+        assert_eq!(
+            select_asset(&assets, "windows", "x86_64", InstallMode::Portable)
+                .unwrap()
+                .name,
+            "airlock_windows_x64.exe"
+        );
+        assert_eq!(
+            select_asset(&assets, "macos", "aarch64", InstallMode::Portable)
+                .unwrap()
+                .name,
+            "airlock_darwin_aarch64"
+        );
+        assert_eq!(
+            select_asset(&assets, "linux", "x86_64", InstallMode::Portable)
+                .unwrap()
+                .name,
+            "airlock_linux_x64"
         );
     }
 

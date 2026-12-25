@@ -620,7 +620,7 @@ mod tests {
             assert!(object.contains_key(key), "missing {key}");
         }
         assert_eq!(value["version"], config::VERSION);
-        assert_eq!(value["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(value["tools"].as_array().unwrap().len(), 1);
         assert_eq!(value["config"]["restrictToWorkspaces"], true);
         assert_eq!(value["config"]["port"], 3334);
         assert_eq!(value["config"]["defaultShell"], "auto");
@@ -784,6 +784,7 @@ mod tests {
             keys(&value["config"]),
             vec![
                 "authEnabled",
+                "autoRun",
                 "autoStart",
                 "defaultShell",
                 "defaultTimeoutSec",
