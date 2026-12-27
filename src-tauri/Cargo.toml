@@ -1,6 +1,6 @@
 [package]
 name = "airlock"
-version = "0.2.1"
+version = "0.3.0"
 description = "Local MCP bridge with optional OAuth 2.1, workspace allow-listing and tunnels"
 authors = ["catnuko", "DeskPort Contributors"]
 license = "LicenseRef-MITNC-1.0"
@@ -29,9 +29,16 @@ anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 axum = "0.8"
+oauth-as = { version = "=1.2.0", features = ["axum", "resource-metadata", "consent", "client-assertion", "jwt-rsa"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rand = "0.8"
 sha2 = "0.10"
+argon2 = "0.5"
+hmac = "0.12"
+subtle = "2"
+chacha20poly1305 = "0.10"
+data-encoding = "2"
+totp-lite = "2"
 base64 = "0.22"
 regex = "1"
 url = "2"
@@ -43,6 +50,7 @@ tar = "0.4"
 libc = "0.2"
 
 [dev-dependencies]
+oauth-as = { version = "=1.2.0", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tempfile = "3"
@@ -53,3 +61,6 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tauri-plugin-updater = "2"

@@ -26,3 +26,6 @@ desktop.ini
 .idea/
 .vscode/
 *.swp
+
+# Local updater signing material
+/.airlock-signing/

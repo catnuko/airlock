@@ -1,0 +1,11 @@
+{
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk4QTg2NUVDRUVEOTgzMTAKUldRUWc5bnU3R1dvbUhodml0R0thcjF0TnAzR0RSS0Y4SFozVVlMd2lxZEVWN01sV2lCSGtpQWQK",
+      "endpoints": [
+        "https://github.com/catnuko/airlock/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true
+    }
+  }
+}

@@ -6,9 +6,14 @@
 use crate::audit::AuditLog;
 use crate::config::{self, secret_preview, ServerConfig, TunnelConfig, TunnelMode};
 use crate::db::{ClientRecord, OAuthDb, TokenRecord};
+use crate::embedded_oauth::EmbeddedOAuth;
+use crate::oauth_storage::SqliteOAuthStore;
+use crate::owner_auth::{OwnerAuth, OwnerStatus};
+use crate::owner_web::OwnerWeb;
 use crate::tools::TOOL_NAMES;
 use anyhow::{Context, Result};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,6 +74,9 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub audit: AuditLog,
     pub db: OAuthDb,
+    pub owner_auth: OwnerAuth,
+    pub oauth_store: SqliteOAuthStore,
+    public_web: Mutex<Option<Arc<OwnerWeb>>>,
     config: Mutex<ServerConfig>,
     tunnel_config: Mutex<TunnelConfig>,
     server: Mutex<ServerRuntime>,
@@ -96,11 +104,16 @@ impl AppState {
         }
         let db = OAuthDb::open(&config::db_path(&data_dir))?;
         let audit = AuditLog::open(&data_dir)?;
+        let owner_auth = OwnerAuth::new(db.clone(), &data_dir)?;
+        let oauth_store = SqliteOAuthStore::new(db.clone())?;
 
         let state = Arc::new(Self {
             data_dir,
             audit,
             db,
+            owner_auth,
+            oauth_store,
+            public_web: Mutex::new(None),
             config: Mutex::new(config.clone()),
             tunnel_config: Mutex::new(tunnel_config.clone()),
             server: Mutex::new(ServerRuntime::new(config.port)),
@@ -156,6 +169,65 @@ impl AppState {
         let mode = config.mode;
         *Self::lock(&self.tunnel_config) = config;
         Self::lock(&self.tunnel).mode = mode;
+    }
+
+    pub fn check_tunnel_login(&self) -> Result<(), String> {
+        if !self.config().auth_enabled {
+            return Err("请先开启 OAuth 认证".into());
+        }
+        if !self.owner_auth.status().map_err(|_| "无法读取远程账号状态")?.configured {
+            return Err("请先在「隧道与接入 → 远程登录」设置账号密码".into());
+        }
+        Ok(())
+    }
+
+    // Only the current cloudflared process can supply a public origin.
+    pub fn public_web(&self) -> Option<Arc<OwnerWeb>> {
+        let tunnel = Self::lock(&self.tunnel);
+        if tunnel.mode != TunnelMode::Named || tunnel.status != "running" || tunnel.pid.is_none() {
+            return None;
+        }
+        Self::lock(&self.public_web).as_ref()
+            .filter(|web| Some(&web.oauth.issuer) == tunnel.public_url.as_ref()).cloned()
+    }
+
+    pub fn public_auth_ready(&self) -> bool {
+        self.check_tunnel_login().is_ok() && self.public_web().is_some()
+    }
+
+    pub fn apply_named_route(&self, pid: u32, origin: Option<String>) -> Result<(), String> {
+        {
+            let mut tunnel = Self::lock(&self.tunnel);
+            if tunnel.pid != Some(pid) || tunnel.mode != TunnelMode::Named
+                || !matches!(tunnel.status.as_str(), "starting" | "running") {
+                return Ok(());
+            }
+            if tunnel.status == "running" && tunnel.public_url == origin { return Ok(()); }
+            tunnel.public_url = None;
+            tunnel.status = "starting".into();
+            let mut cache = Self::lock(&self.public_web);
+            *cache = None;
+            let origin = origin.ok_or("未找到唯一的固定域名，请检查 Cloudflare 路由是否指向本机 MCP 端口")?;
+            let oauth = EmbeddedOAuth::new(&origin, self.oauth_store.clone())
+                .map_err(|_| "已识别域名，但无法初始化 OAuth，请检查隧道路由")?;
+            *cache = Some(Arc::new(OwnerWeb::new(oauth, self.owner_auth.clone())));
+            tunnel.public_url = Some(origin);
+            tunnel.status = "running".into();
+            tunnel.error = None;
+        }
+        self.notify();
+        Ok(())
+    }
+
+    pub fn fail_pending_route(&self, pid: u32, message: &str) -> bool {
+        {
+            let mut tunnel = Self::lock(&self.tunnel);
+            if tunnel.pid != Some(pid) || tunnel.status != "starting" { return false; }
+            tunnel.error = Some(message.into());
+            tunnel.status = "error".into();
+        }
+        self.notify();
+        true
     }
 
     // -- logging ----------------------------------------------------------
@@ -401,6 +473,30 @@ impl AppState {
 
         let clients = self.db.list_clients().unwrap_or_default();
         let tokens = self.db.list_tokens().unwrap_or_default();
+        let mut tokens_by_client: HashMap<&str, Vec<&TokenRecord>> = HashMap::new();
+        for token in &tokens {
+            if let Some(client_id) = token.client_id.as_deref() {
+                tokens_by_client.entry(client_id).or_default().push(token);
+            }
+        }
+        let client_views: Vec<OAuthClientView> = clients
+            .iter()
+            .map(|client| {
+                let owned = tokens_by_client
+                    .get(client.client_id.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                client_view(client, owned, now)
+            })
+            .collect();
+        let pending_client_count = client_views
+            .iter()
+            .filter(|client| client.status == "pending")
+            .count();
+        let usable_client_count = client_views
+            .iter()
+            .filter(|client| client.status == "active" || client.status == "refreshable")
+            .count();
 
         let binaries = crate::tunnel::detect_binaries(&self.data_dir);
 
@@ -434,12 +530,20 @@ impl AppState {
             },
             server,
             tunnel,
+            owner_auth: self.owner_auth.status().unwrap_or(OwnerStatus {
+                configured: false,
+                username: None,
+                totp_enabled: false,
+            }),
+            remote_clients: self.oauth_store.authorized_clients().unwrap_or_default(),
             oauth: OAuthView {
-                client_count: clients.len(),
+                client_count: client_views.len(),
                 active_token_count: self.db.count_active_tokens(now).unwrap_or_else(|_| {
                     tokens.iter().filter(|token| !token.is_expired(now)).count()
                 }),
-                clients: clients.iter().map(client_view).collect(),
+                pending_client_count,
+                usable_client_count,
+                clients: client_views,
                 tokens: tokens.iter().map(|token| token_view(token, now)).collect(),
             },
             now,
@@ -463,11 +567,35 @@ fn push_log(buffer: &mut Vec<String>, message: &str, max: usize) {
     }
 }
 
-fn client_view(client: &ClientRecord) -> OAuthClientView {
+fn client_status(
+    tokens: &[&TokenRecord],
+    now: i64,
+    last_authorized_at: Option<i64>,
+) -> &'static str {
+    if tokens
+        .iter()
+        .any(|token| token.token_type == "access" && !token.is_expired(now))
+    {
+        return "active";
+    }
+    if tokens.iter().any(|token| token.token_type == "refresh") {
+        return "refreshable";
+    }
+    if !tokens.is_empty() || last_authorized_at.is_some() {
+        return "expired";
+    }
+    "pending"
+}
+
+fn client_view(client: &ClientRecord, tokens: &[&TokenRecord], now: i64) -> OAuthClientView {
+    let last_used_at = tokens.iter().filter_map(|token| token.last_used_at).max();
     OAuthClientView {
         client_id: client.client_id.clone(),
         client_name: client.client_name.clone(),
         created_at: client.created_at,
+        last_authorized_at: client.last_authorized_at,
+        last_used_at,
+        status: client_status(tokens, now, client.last_authorized_at).to_string(),
     }
 }
 
@@ -480,6 +608,7 @@ fn token_view(token: &TokenRecord, now: i64) -> OAuthTokenView {
         scope: token.scope.clone(),
         expires_at: token.expires_at,
         created_at: token.created_at,
+        last_used_at: token.last_used_at,
         expired: token.is_expired(now),
     }
 }
@@ -537,6 +666,9 @@ pub struct OAuthClientView {
     pub client_id: String,
     pub client_name: String,
     pub created_at: i64,
+    pub last_authorized_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -549,6 +681,7 @@ pub struct OAuthTokenView {
     pub scope: String,
     pub expires_at: Option<i64>,
     pub created_at: i64,
+    pub last_used_at: Option<i64>,
     pub expired: bool,
 }
 
@@ -557,6 +690,8 @@ pub struct OAuthTokenView {
 pub struct OAuthView {
     pub client_count: usize,
     pub active_token_count: usize,
+    pub pending_client_count: usize,
+    pub usable_client_count: usize,
     pub clients: Vec<OAuthClientView>,
     pub tokens: Vec<OAuthTokenView>,
 }
@@ -574,6 +709,8 @@ pub struct AppStateSnapshot {
     pub server: ServerView,
     pub tunnel: TunnelView,
     pub oauth: OAuthView,
+    pub owner_auth: OwnerStatus,
+    pub remote_clients: Vec<crate::oauth_storage::AuthorizedClientView>,
     pub now: i64,
 }
 
@@ -630,7 +767,7 @@ mod tests {
         assert_eq!(value["server"]["localUrl"], "http://127.0.0.1:3334/mcp");
         assert_eq!(value["tunnel"]["status"], "stopped");
         assert!(value["tunnel"]["mcpUrl"].is_null());
-        assert_eq!(value["tunnelConfig"]["mode"], "quick");
+        assert_eq!(value["tunnelConfig"]["mode"], "named");
         assert_eq!(value["binaries"]["installingCloudflared"], false);
         assert_eq!(value["oauth"]["clientCount"], 0);
         assert_eq!(value["oauth"]["activeTokenCount"], 0);
@@ -704,6 +841,7 @@ mod tests {
                 response_types: vec![],
                 token_endpoint_auth_method: "none".into(),
                 created_at: 1,
+                last_authorized_at: None,
             })
             .unwrap();
         state
@@ -715,17 +853,106 @@ mod tests {
                 scope: "mcp:tools".into(),
                 expires_at: Some(config::now_ms() + 60_000),
                 created_at: 2,
+                last_used_at: Some(3),
             })
             .unwrap();
 
         let snapshot = state.snapshot();
         assert_eq!(snapshot.oauth.client_count, 1);
         assert_eq!(snapshot.oauth.active_token_count, 1);
+        assert_eq!(snapshot.oauth.pending_client_count, 0);
+        assert_eq!(snapshot.oauth.usable_client_count, 1);
         assert_eq!(snapshot.oauth.clients[0].client_name, "Claude");
+        assert_eq!(snapshot.oauth.clients[0].status, "active");
+        assert_eq!(snapshot.oauth.clients[0].last_used_at, Some(3));
         let token = &snapshot.oauth.tokens[0];
         assert!(token.token_prefix.starts_with("abcdefgh"));
         assert!(token.token_prefix.ends_with("6789"));
         assert!(!token.expired);
+        assert_eq!(token.last_used_at, Some(3));
+    }
+
+    #[test]
+    fn oauth_client_status_distinguishes_usable_from_failed_attempts() {
+        let (_dir, state) = state();
+        let now = config::now_ms();
+        for (id, name) in [
+            ("dp_pending", "Google"),
+            ("dp_expired", "Expired"),
+            ("dp_refresh", "Refreshable"),
+            ("dp_active", "Active"),
+        ] {
+            state
+                .db
+                .save_client(&ClientRecord {
+                    client_id: id.into(),
+                    client_secret: None,
+                    client_name: name.into(),
+                    redirect_uris: vec![],
+                    grant_types: vec![],
+                    response_types: vec![],
+                    token_endpoint_auth_method: "none".into(),
+                    created_at: 1,
+                    last_authorized_at: if id == "dp_pending" { None } else { Some(2) },
+                })
+                .unwrap();
+        }
+        state
+            .db
+            .save_token(&TokenRecord {
+                token: "expired-access".into(),
+                token_type: "access".into(),
+                client_id: Some("dp_expired".into()),
+                scope: "mcp:tools".into(),
+                expires_at: Some(now - 1_000),
+                created_at: 2,
+                last_used_at: None,
+            })
+            .unwrap();
+        state
+            .db
+            .save_token(&TokenRecord {
+                token: "refresh-only".into(),
+                token_type: "refresh".into(),
+                client_id: Some("dp_refresh".into()),
+                scope: "mcp:tools".into(),
+                expires_at: None,
+                created_at: 2,
+                last_used_at: None,
+            })
+            .unwrap();
+        state
+            .db
+            .save_token(&TokenRecord {
+                token: "active-access".into(),
+                token_type: "access".into(),
+                client_id: Some("dp_active".into()),
+                scope: "mcp:tools".into(),
+                expires_at: Some(now + 60_000),
+                created_at: 2,
+                last_used_at: None,
+            })
+            .unwrap();
+
+        let oauth = state.snapshot().oauth;
+        let status = |id: &str| {
+            oauth
+                .clients
+                .iter()
+                .find(|client| client.client_id == id)
+                .map(|client| client.status.clone())
+                .unwrap()
+        };
+        assert_eq!(status("dp_pending"), "pending");
+        assert_eq!(status("dp_expired"), "expired");
+        assert_eq!(status("dp_refresh"), "refreshable");
+        assert_eq!(status("dp_active"), "active");
+        assert_eq!(oauth.client_count, 4);
+        assert_eq!(oauth.pending_client_count, 1);
+        assert_eq!(oauth.usable_client_count, 2);
+        // The active client sorts independently of its token rows: 2 active
+        // token rows here (refresh-only + active-access), one expired.
+        assert_eq!(oauth.active_token_count, 2);
     }
 
     #[test]
@@ -749,6 +976,7 @@ mod tests {
                 response_types: vec![],
                 token_endpoint_auth_method: "none".into(),
                 created_at: 1,
+                last_authorized_at: None,
             })
             .unwrap();
         state
@@ -760,6 +988,7 @@ mod tests {
                 scope: "mcp:tools".into(),
                 expires_at: None,
                 created_at: 2,
+                last_used_at: None,
             })
             .unwrap();
 
@@ -772,7 +1001,9 @@ mod tests {
                 "dataDir",
                 "now",
                 "oauth",
+                "ownerAuth",
                 "platform",
+                "remoteClients",
                 "server",
                 "tools",
                 "tunnel",
@@ -839,11 +1070,25 @@ mod tests {
         );
         assert_eq!(
             keys(&value["oauth"]),
-            vec!["activeTokenCount", "clientCount", "clients", "tokens"]
+            vec![
+                "activeTokenCount",
+                "clientCount",
+                "clients",
+                "pendingClientCount",
+                "tokens",
+                "usableClientCount"
+            ]
         );
         assert_eq!(
             keys(&value["oauth"]["clients"][0]),
-            vec!["clientId", "clientName", "createdAt"]
+            vec![
+                "clientId",
+                "clientName",
+                "createdAt",
+                "lastAuthorizedAt",
+                "lastUsedAt",
+                "status"
+            ]
         );
         assert_eq!(
             keys(&value["oauth"]["tokens"][0]),
@@ -852,6 +1097,7 @@ mod tests {
                 "createdAt",
                 "expired",
                 "expiresAt",
+                "lastUsedAt",
                 "scope",
                 "tokenId",
                 "tokenPrefix",

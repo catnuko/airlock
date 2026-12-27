@@ -125,8 +125,15 @@ pub fn start(state: &Arc<AppState>) -> Result<(), String> {
         return Ok(());
     }
 
+    if !state.server_running() {
+        return Err("Start the local MCP server before starting the tunnel".into());
+    }
     let tunnel_config = state.tunnel_config();
     let mode = tunnel_config.mode;
+    if mode != TunnelMode::Named {
+        return Err("远程登录需要 Cloudflare Named Tunnel，请选择 Fixed 模式".into());
+    }
+    state.check_tunnel_login()?;
     let port = state.server_port();
     let binaries = detect_binaries(&state.data_dir);
 
@@ -150,7 +157,7 @@ pub fn start(state: &Arc<AppState>) -> Result<(), String> {
                 "cloudflared is not installed. Use the install button to download it.".to_string()
             })?;
             if tunnel_config.cloudflare_token.is_empty() {
-                return Err("Cloudflare Named Tunnel requires a tunnel token".to_string());
+                return Err("请填写 Cloudflare Tunnel Token 并保存设置".to_string());
             }
             (
                 exe,
@@ -160,7 +167,7 @@ pub fn start(state: &Arc<AppState>) -> Result<(), String> {
                     "--token".to_string(),
                     tunnel_config.cloudflare_token.clone(),
                 ],
-                Some(tunnel_config.fixed_url.clone()).filter(|url| !url.is_empty()),
+                None,
             )
         }
         TunnelMode::Ngrok => {
@@ -239,17 +246,26 @@ pub fn start(state: &Arc<AppState>) -> Result<(), String> {
         .map(str::to_string)
         .collect::<Vec<_>>();
     if let Some(stdout) = child.stdout.take() {
-        spawn_pump(stdout, Arc::clone(state), mode, port, secrets.clone());
+        spawn_pump(stdout, Arc::clone(state), pid, mode, port, secrets.clone());
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_pump(stderr, Arc::clone(state), mode, port, secrets);
+        spawn_pump(stderr, Arc::clone(state), pid, mode, port, secrets);
     }
 
+    let weak = Arc::downgrade(state);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        if let Some(state) = weak.upgrade() {
+            if state.fail_pending_route(pid, &format!("60 秒内未收到固定域名，请检查 Token、网络和指向 http://127.0.0.1:{port} 的 Cloudflare 路由")) {
+                kill_tree(pid);
+            }
+        }
+    });
     let monitor_state = Arc::clone(state);
     std::thread::spawn(move || {
         let status = child.wait();
         let code = status.ok().and_then(|status| status.code());
-        if code != Some(0) && monitor_state.tunnel_pid() == Some(pid) {
+        if code != Some(0) && monitor_state.tunnel_pid() == Some(pid) && monitor_state.tunnel_status() != "error" {
             monitor_state.push_tunnel_log(format!(
                 "Tunnel process exited unexpectedly (code {code:?})"
             ));
@@ -268,6 +284,7 @@ pub fn start(state: &Arc<AppState>) -> Result<(), String> {
 fn spawn_pump<R: Read + Send + 'static>(
     reader: R,
     state: Arc<AppState>,
+    pid: u32,
     mode: TunnelMode,
     port: u16,
     secrets: Vec<String>,
@@ -300,11 +317,10 @@ fn spawn_pump<R: Read + Send + 'static>(
                     }
                 }
                 TunnelMode::Named => {
-                    if let Some(url) = extract_ingress_url(&safe, port) {
-                        state.tunnel_set_public_url_if_empty(url);
-                        state.tunnel_mark_running();
-                    } else if safe.contains("Registered tunnel connection") {
-                        state.tunnel_mark_running();
+                    if safe.contains("config=") && (safe.contains("ingress") || safe.contains("Updated to new configuration")) {
+                        if let Err(message) = state.apply_named_route(pid, extract_ingress_url(&safe, port)) {
+                            if state.fail_pending_route(pid, &message) { kill_tree(pid); }
+                        }
                     }
                 }
                 TunnelMode::Ngrok => {
@@ -359,25 +375,33 @@ fn matching_json_end(payload: &str) -> Option<usize> {
 pub fn extract_ingress_url(line: &str, port: u16) -> Option<String> {
     let index = line.find("config=")?;
     let rest = &line[index + 7..];
-    let start = rest.find('{')?;
-    let payload = &rest[start..];
-    let end = matching_json_end(payload)?;
-    let unescaped = payload[..=end].replace("\\\"", "\"");
-    let value: serde_json::Value = serde_json::from_str(&unescaped).ok()?;
-    let ingress = value.get("ingress")?.as_array()?;
-    for rule in ingress {
-        let Some(hostname) = rule.get("hostname").and_then(|value| value.as_str()) else {
+    let rest = rest.trim_start();
+    let decoded;
+    let payload = if rest.starts_with('"') {
+        decoded = serde_json::Deserializer::from_str(rest).into_iter::<String>().next()?.ok()?;
+        decoded.as_str()
+    } else {
+        rest
+    };
+    let value: serde_json::Value = serde_json::from_str(&payload[..=matching_json_end(payload)?]).ok()?;
+    let mut found = None;
+    for rule in value.get("ingress")?.as_array()? {
+        let service = rule.get("service")?.as_str()?.trim_end_matches('/');
+        if !["127.0.0.1", "localhost", "[::1]"].iter().any(|host| service == format!("http://{host}:{port}")) {
             continue;
-        };
-        let service = rule
-            .get("service")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        if service.contains(&format!(":{port}")) && !hostname.is_empty() {
-            return Some(format!("https://{hostname}"));
         }
+        if found.is_some() || rule["path"].as_str().is_some_and(|p| !p.is_empty()) { return None; }
+        let host = rule.get("hostname")?.as_str()?.to_ascii_lowercase();
+        if !host.contains('.') || host.len() > 253 || host.parse::<std::net::IpAddr>().is_ok()
+            || host.ends_with(".trycloudflare.com")
+            || host.split('.').any(|label| label.is_empty() || label.len() > 63
+                || label.starts_with('-') || label.ends_with('-')
+                || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+            return None;
+        }
+        found = Some(format!("https://{host}"));
     }
-    None
+    found
 }
 
 pub fn stop(state: &Arc<AppState>) {
@@ -574,6 +598,56 @@ mod tests {
             extract_quick_url(line).as_deref(),
             Some("https://funny-otter-deskport.trycloudflare.com")
         );
+    }
+
+    #[test]
+    fn named_route_must_be_unique_and_local() {
+        let base = r#"config={"ingress":[{"hostname":"mcp.example.com","service":"http://127.0.0.1:3334"}]}"#;
+        for bad in [
+            base.replace("3334", "33340"),
+            base.replace("127.0.0.1", "other.example.com"),
+            base.replace("mcp.example.com", "*.example.com"),
+            base.replace("mcp.example.com", "mcp.trycloudflare.com"),
+            base.replace("mcp.example.com", "mcp.example.com/path"),
+            base.replace("[{", r#"[{"hostname":"second.example.com","service":"http://localhost:3334"},{"#),
+        ] {
+            assert_eq!(extract_ingress_url(&bad, 3334), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_only_named_start_and_stop() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open(dir.path()).unwrap();
+        let mut cfg = state.config();
+        cfg.restrict_to_workspaces = false;
+        state.replace_config(cfg);
+        state.owner_auth.setup("owner", "test-only-password-123").unwrap();
+        let mut tc = state.tunnel_config();
+        tc.mode = TunnelMode::Named;
+        tc.cloudflare_token = "test-only-token".into();
+        tc.fixed_url.clear();
+        state.replace_tunnel_config(tc);
+        let _shutdown = state.server_begin_start(3334).unwrap();
+        let exe = config::bin_dir(dir.path()).join("cloudflared");
+        std::fs::write(&exe, r#"#!/bin/sh
+test "$4" = "test-only-token" || exit 1
+echo 'INF Registered tunnel connection' >&2
+echo 'INF Updated to new configuration config="{\"ingress\":[{\"hostname\":\"mcp.example.com\",\"service\":\"http://127.0.0.1:3334\"},{\"service\":\"http_status:404\"}]}" version=1' >&2
+exec sleep 5
+"#).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        start(&state).unwrap();
+        for _ in 0..100 {
+            if state.public_auth_ready() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let issuer = state.public_web().map(|web| web.oauth.issuer.clone());
+        stop(&state);
+        assert_eq!(issuer.as_deref(), Some("https://mcp.example.com"));
+        assert!(state.public_web().is_none());
     }
 
     #[test]

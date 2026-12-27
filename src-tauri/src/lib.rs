@@ -3,7 +3,11 @@
 mod audit;
 mod config;
 mod db;
+mod embedded_oauth;
 mod mcp_server;
+mod oauth_storage;
+mod owner_auth;
+mod owner_web;
 mod state;
 mod tools;
 mod tunnel;
@@ -128,6 +132,14 @@ fn save_config(
     let state = state.inner().clone();
     let mut config = config;
     config.normalize();
+    if matches!(state.tunnel_status().as_str(), "starting" | "running")
+        && !config.auth_enabled
+    {
+        state.push_server_log(
+            "请先停止公网隧道，再关闭 OAuth 认证",
+        );
+        return state.snapshot();
+    }
     if let Err(err) = config::save_server_config(&state.data_dir, &config) {
         state.push_server_log(format!("Failed to save config.json: {err}"));
     }
@@ -162,12 +174,128 @@ fn save_tunnel_config(
     let state = state.inner().clone();
     let mut current = state.tunnel_config();
     patch.apply(&mut current);
+    if matches!(state.tunnel_status().as_str(), "starting" | "running")
+        && current != state.tunnel_config()
+    {
+        state.push_tunnel_log("Stop the tunnel before changing its configuration");
+        return state.snapshot();
+    }
     if let Err(err) = config::save_tunnel_config(&state.data_dir, &current) {
         state.push_tunnel_log(format!("Failed to save tunnel.json: {err}"));
     }
     state.replace_tunnel_config(current);
     state.notify();
     state.snapshot()
+}
+
+#[tauri::command]
+async fn owner_setup(
+    username: String,
+    password: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let auth = state.owner_auth.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        auth.setup(&username, &password).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Account operation failed".to_string())??;
+    state.notify();
+    Ok(())
+}
+
+#[tauri::command]
+async fn owner_change_password(
+    current_password: String,
+    new_password: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let auth = state.owner_auth.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        auth.change_password(&current_password, &new_password)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Account operation failed".to_string())??;
+    state.notify();
+    Ok(())
+}
+
+#[tauri::command]
+async fn owner_begin_totp(
+    password: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<owner_auth::TotpEnrollment, String> {
+    let auth = state.owner_auth.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        auth.begin_totp(&password).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Account operation failed".to_string())?
+}
+
+#[tauri::command]
+async fn owner_confirm_totp(code: String, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state
+        .owner_auth
+        .confirm_totp(&code)
+        .map_err(|e| e.to_string())?;
+    state.notify();
+    Ok(())
+}
+
+#[tauri::command]
+async fn owner_disable_totp(
+    password: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let auth = state.owner_auth.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        auth.disable_totp(&password).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Account operation failed".to_string())??;
+    state.notify();
+    Ok(())
+}
+
+#[tauri::command]
+async fn revoke_remote_client(
+    consent_id: String,
+    remove: Option<bool>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<RevokeResult, String> {
+    let client = state
+        .oauth_store
+        .authorized_clients()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|c| c.consent_id == consent_id);
+    let Some(client) = client else {
+        return Ok(RevokeResult { deleted: 0 });
+    };
+    use oauth_as::Storage;
+    let now = std::time::SystemTime::now();
+    let window = oauth_as::store::RevocationWindow {
+        recorded_at: now,
+        until: now + std::time::Duration::from_secs(31 * 24 * 60 * 60),
+    };
+    let deleted = if remove.unwrap_or(false) {
+        state.oauth_store.delete_client(&oauth_as::ClientId::new(&client.client_id), window)
+            .await.map_err(|e| e.to_string())? as u64
+    } else {
+        state.oauth_store.revoke_consent(&consent_id, window)
+            .await.map_err(|e| e.to_string())?
+    };
+    state
+        .owner_auth
+        .forget_client(&client.client_id)
+        .map_err(|e| e.to_string())?;
+    state.push_server_log("Revoked remote OAuth client consent");
+    state.notify();
+    Ok(RevokeResult {
+        deleted: deleted as usize,
+    })
 }
 
 #[tauri::command]
@@ -178,6 +306,38 @@ fn revoke_token(token_id: Option<String>, state: State<'_, Arc<AppState>>) -> Re
         _ => state.db.revoke_all().unwrap_or(0),
     };
     state.push_server_log(format!("Revoked {deleted} OAuth token(s)"));
+    state.notify();
+    RevokeResult { deleted }
+}
+
+#[tauri::command]
+fn revoke_client(client_id: String, state: State<'_, Arc<AppState>>) -> RevokeResult {
+    let state = state.inner().clone();
+    let deleted = state.db.revoke_client(&client_id).unwrap_or(0);
+    state.push_server_log(format!(
+        "Revoked {deleted} OAuth token(s) for client {client_id}"
+    ));
+    state.notify();
+    RevokeResult { deleted }
+}
+
+#[tauri::command]
+fn delete_client(client_id: String, state: State<'_, Arc<AppState>>) -> RevokeResult {
+    let state = state.inner().clone();
+    let deleted = state.db.delete_client(&client_id).unwrap_or(0);
+    state.push_server_log(format!("Removed OAuth client {client_id}"));
+    state.notify();
+    RevokeResult { deleted }
+}
+
+#[tauri::command]
+fn cleanup_unused_clients(state: State<'_, Arc<AppState>>) -> RevokeResult {
+    let state = state.inner().clone();
+    let deleted = state
+        .db
+        .cleanup_unused_clients(config::now_ms())
+        .unwrap_or(0);
+    state.push_server_log(format!("Cleaned up {deleted} unused OAuth client(s)"));
     state.notify();
     RevokeResult { deleted }
 }
@@ -237,7 +397,12 @@ fn open_data_dir(state: State<'_, Arc<AppState>>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn check_update() -> Result<updater::UpdateCheckResult, String> {
+async fn check_update(app: tauri::AppHandle) -> Result<updater::UpdateCheckResult, String> {
+    #[cfg(target_os = "macos")]
+    if updater::current_install_mode() == updater::InstallMode::Dmg {
+        return updater::mac_update::prepare(app).await;
+    }
+    let _ = app;
     tauri::async_runtime::spawn_blocking(updater::check_for_updates)
         .await
         .map_err(|err| format!("Update check failed: {err}"))?
@@ -253,6 +418,10 @@ async fn install_update(
 ) -> Result<(), String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        if updater::current_install_mode() == updater::InstallMode::Dmg {
+            return updater::mac_update::install(&app, &state, &asset_name);
+        }
         updater::install_update(&app, &state, &download_url, &asset_name, &install_mode)
     })
     .await
@@ -406,7 +575,10 @@ fn setup_tray(app: &mut tauri::App, state: Arc<AppState>) -> tauri::Result<()> {
 // ---------------------------------------------------------------------------
 
 pub fn run() {
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let builder = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_autostart::init(
@@ -450,6 +622,22 @@ pub fn run() {
             }
 
             let config = state.config();
+            #[cfg(target_os = "macos")]
+            {
+                let marker = state.data_dir.join("update-resume");
+                if let Ok(value) = std::fs::read_to_string(&marker) {
+                    let _ = std::fs::remove_file(marker);
+                    match value.strip_prefix(&format!("{}:", config::VERSION)) {
+                        Some("all") => { start_all_inner(&state); return Ok(()); }
+                        Some("local") => {
+                            if let Err(e) = start_server_inner(&state) { state.push_server_log(e); }
+                            return Ok(());
+                        }
+                        Some("off") => return Ok(()),
+                        _ => {}
+                    }
+                }
+            }
             if config.auto_run || config.auto_start {
                 let mode = state.tunnel_config().mode;
                 state.push_server_log(format!(
@@ -473,7 +661,16 @@ pub fn run() {
             clear_logs,
             save_config,
             save_tunnel_config,
+            owner_setup,
+            owner_change_password,
+            owner_begin_totp,
+            owner_confirm_totp,
+            owner_disable_totp,
+            revoke_remote_client,
             revoke_token,
+            revoke_client,
+            delete_client,
+            cleanup_unused_clients,
             pick_folder,
             install_cloudflared,
             open_data_dir,

@@ -40,7 +40,16 @@
     "clear_logs",
     "save_config",
     "save_tunnel_config",
+    "owner_setup",
+    "owner_change_password",
+    "owner_begin_totp",
+    "owner_confirm_totp",
+    "owner_disable_totp",
+    "revoke_remote_client",
     "revoke_token",
+    "revoke_client",
+    "delete_client",
+    "cleanup_unused_clients",
     "pick_folder",
     "install_cloudflared",
     "open_data_dir",
@@ -160,18 +169,42 @@
         logs: []
       },
       oauth: {
-        clientCount: 2,
-        activeTokenCount: 2,
+        clientCount: 4,
+        activeTokenCount: 3,
+        pendingClientCount: 2,
+        usableClientCount: 2,
         clients: [
           {
             clientId: "dp_7c41a9e28b3f5d60e1a4c8",
             clientName: "Claude Desktop",
-            createdAt: now - 2 * 24 * 60 * 60 * 1000
+            createdAt: now - 2 * 24 * 60 * 60 * 1000,
+            lastAuthorizedAt: now - 2 * 24 * 60 * 60 * 1000,
+            lastUsedAt: now - 5 * 60 * 1000,
+            status: "active"
           },
           {
             clientId: "dp_1f09b6d4c7e28a53f0b1d6",
             clientName: "Cursor",
-            createdAt: now - 5 * 60 * 60 * 1000
+            createdAt: now - 5 * 60 * 60 * 1000,
+            lastAuthorizedAt: now - 5 * 60 * 60 * 1000,
+            lastUsedAt: null,
+            status: "refreshable"
+          },
+          {
+            clientId: "dp_c79e88e18373e42aeed878df",
+            clientName: "Google",
+            createdAt: now - 3 * 60 * 60 * 1000,
+            lastAuthorizedAt: null,
+            lastUsedAt: null,
+            status: "pending"
+          },
+          {
+            clientId: "dp_1299330ad7ad17f5f8cbd1d5",
+            clientName: "Google",
+            createdAt: now - 4 * 60 * 60 * 1000,
+            lastAuthorizedAt: null,
+            lastUsedAt: null,
+            status: "pending"
           }
         ],
         tokens: [
@@ -183,27 +216,30 @@
             scope: "mcp:tools",
             expiresAt: now + 5 * 24 * 60 * 60 * 1000,
             createdAt: now - 2 * 24 * 60 * 60 * 1000,
+            lastUsedAt: now - 5 * 60 * 1000,
             expired: false
           },
           {
             tokenId: "mock-refresh-token-02",
             tokenPrefix: "5e6f7a8b...1c2d",
             tokenType: "refresh",
+            clientId: "dp_7c41a9e28b3f5d60e1a4c8",
+            scope: "mcp:tools",
+            expiresAt: null,
+            createdAt: now - 2 * 24 * 60 * 60 * 1000,
+            lastUsedAt: null,
+            expired: false
+          },
+          {
+            tokenId: "mock-refresh-token-03",
+            tokenPrefix: "9081a2b3...7e6f",
+            tokenType: "refresh",
             clientId: "dp_1f09b6d4c7e28a53f0b1d6",
             scope: "mcp:tools",
             expiresAt: null,
             createdAt: now - 5 * 60 * 60 * 1000,
+            lastUsedAt: null,
             expired: false
-          },
-          {
-            tokenId: "mock-access-token-03",
-            tokenPrefix: "9081a2b3...7e6f",
-            tokenType: "access",
-            clientId: "dp_1f09b6d4c7e28a53f0b1d6",
-            scope: "mcp:tools",
-            expiresAt: now - 60 * 60 * 1000,
-            createdAt: now - 3 * 24 * 60 * 60 * 1000,
-            expired: true
           }
         ]
       },
@@ -220,6 +256,7 @@
     logSource: "server",
     toolsOpen: false,
     runtimeOpen: false,
+    legacyOpen: false,
     busy: null,
     picking: false,
     installing: false,
@@ -235,7 +272,7 @@
     preview: false,
     draft: {
       mode: "quick",
-      tunnel: { cfToken: "", cfUrl: "", ngrokToken: "", ngrokDomain: "" },
+      tunnel: { cfToken: "", ngrokToken: "", ngrokDomain: "" },
       runtime: { port: "3334", shell: "auto", timeout: "60", maxOut: "20000" }
     },
     logSig: "",
@@ -347,17 +384,19 @@
     els.modalBody.textContent = (options && options.message) || "";
     els.modalConfirm.textContent = (options && options.confirmLabel) || "确认";
     els.modalConfirm.className = "btn btn-sm " + (options && options.danger === false ? "btn-primary" : "btn-danger");
+    els.modal.classList.remove("owner-modal");
     els.modal.classList.add("open");
     els.modal.setAttribute("aria-hidden", "false");
     setTimeout(function () {
-      els.modalConfirm.focus();
+      if (!els.modal.classList.contains("owner-modal")) els.modalConfirm.focus();
     }, 30);
   }
 
   function closeConfirm() {
-    els.modal.classList.remove("open");
+    els.modal.classList.remove("open", "owner-modal");
     els.modal.setAttribute("aria-hidden", "true");
     ui.confirm = null;
+    els.modalBody.textContent = "";
     if (ui.modalReturnFocus && ui.modalReturnFocus.isConnected) {
       ui.modalReturnFocus.focus();
     }
@@ -366,10 +405,12 @@
 
   function acceptConfirm() {
     var callback = ui.confirm && ui.confirm.onConfirm;
+    var values = ui.confirm && ui.confirm.collect ? ui.confirm.collect() : undefined;
+    if (values === null) return;
     closeConfirm();
     if (typeof callback === "function") {
       Promise.resolve()
-        .then(callback)
+        .then(function () { return callback(values); })
         .catch(function (err) {
           showToast("操作失败：" + errorMessage(err), "error");
         });
@@ -553,7 +594,6 @@
     if (draft.mode !== (tc.mode || "quick")) return true;
     if (String(draft.tunnel.cfToken || "").trim() !== "") return true;
     if (String(draft.tunnel.ngrokToken || "").trim() !== "") return true;
-    if (String(draft.tunnel.cfUrl || "") !== String(tc.fixedUrl || "")) return true;
     if (String(draft.tunnel.ngrokDomain || "") !== String(tc.ngrokDomain || "")) return true;
     return false;
   }
@@ -581,7 +621,6 @@
     ui.draft.mode = tc.mode || "quick";
     ui.draft.tunnel = {
       cfToken: "",
-      cfUrl: tc.fixedUrl || "",
       ngrokToken: "",
       ngrokDomain: tc.ngrokDomain || ""
     };
@@ -904,10 +943,16 @@
 
   function updateNotice() {
     var info = ui.update.info;
+    if (ui.update.checking && ui.update.progress) {
+      var pct = ui.update.progress.percent;
+      return '<div class="notice update" role="status"><span class="spinner"></span><span>正在下载更新… ' +
+        (typeof pct === "number" ? pct + "%" : esc(formatBytes(ui.update.progress.downloaded))) + '</span></div>';
+    }
     if (!info || !info.hasUpdate || ui.update.dismissed) return "";
+    var signedMac = info.installMode === "signed-mac";
     var installing = ui.update.installing;
     var progress = ui.update.progress;
-    var canDirectInstall = Boolean(info.downloadUrl && info.assetName && info.installMode !== "manual");
+    var canDirectInstall = signedMac || Boolean(info.downloadUrl && info.assetName && info.installMode !== "manual");
     var sizeText = info.assetSize ? " · " + formatBytes(info.assetSize) : "";
     var descHtml = "";
     if (installing && progress) {
@@ -932,7 +977,7 @@
     } else {
       descHtml =
         '<p class="notice-desc">' +
-        esc(summarizeReleaseNotes(info.releaseNotes) + sizeText) +
+        esc((signedMac ? "更新已下载，签名验证通过" : summarizeReleaseNotes(info.releaseNotes)) + sizeText) +
         "</p>";
     }
 
@@ -941,10 +986,10 @@
       primaryBtn = installing
         ? '<button class="btn btn-sm btn-primary" disabled><span class="spinner"></span><span>更新中…</span></button>'
         : '<button class="btn btn-sm btn-primary" data-action="install-update"' +
-          (ui.busy ? " disabled" : "") +
+          (ui.busy || ui.update.checking ? " disabled" : "") +
           ">" +
-          icon("download") +
-          "<span>立即更新</span></button>";
+          icon(signedMac ? "arrow-up" : "download") +
+          "<span>" + (signedMac ? "安装并重启" : "立即更新") + "</span></button>";
     } else {
       primaryBtn =
         '<button class="btn btn-sm btn-primary" data-action="open-release-page">' +
@@ -1379,9 +1424,7 @@
     var busyAttr = ui.busy ? " disabled" : "";
 
     var tiles = [
-      ["quick", "Quick", "零配置临时域名"],
-      ["named", "Fixed", "固定域名隧道"],
-      ["ngrok", "ngrok", "自有固定域名"]
+      ["named", "Fixed", "固定 HTTPS 域名隧道"]
     ]
       .map(function (entry) {
         var active = mode === entry[0];
@@ -1412,10 +1455,10 @@
         '<div class="callout">' +
         icon("globe") +
         "<div><strong>零配置，开箱即用。</strong> 自动生成 <span class=\"mono\">*.trycloudflare.com</span> " +
-        "公网地址，无需域名或 Cloudflare 账号；每次重启地址会变化。</div></div>";
+        "公网地址会变化，不再支持远程 OAuth。请切换到 Fixed 固定域名模式。</div></div>";
     } else if (mode === "named") {
       fields =
-        '<div class="form-grid">' +
+        '<div>' +
         '<label class="field">' +
         '<span class="field-label"><span>Cloudflare Tunnel Token</span>' +
         (tunnelConfig.hasCloudflareToken ? '<span class="saved-tag">已保存</span>' : "") +
@@ -1435,19 +1478,10 @@
           : "Token 只保存在本机 tunnel.json。") +
         "</span>" +
         "</label>" +
-        '<label class="field">' +
-        '<span class="field-label"><span>固定域名 URL</span><span class="opt">可选</span></span>' +
-        '<input class="input" type="text" data-draft="tunnel.cfUrl" autocomplete="off" spellcheck="false" value="' +
-        esc(draft.tunnel.cfUrl) +
-        '" placeholder="https://mcp.example.com"' +
-        busyAttr +
-        " />" +
-        '<span class="field-hint">留空时自动识别 Cloudflare 路由。</span>' +
-        "</label>" +
         "</div>" +
         '<div class="callout">' +
         icon("key") +
-        "<div>在 Cloudflare Zero Trust → Networks → Tunnels 创建隧道并复制 Token，再为它绑定一个 Public Hostname。</div></div>";
+        "<div>启动后自动识别指向本机 MCP 端口的固定域名。请在 Cloudflare 中为该端口配置一条公网路由。</div></div>";
     } else {
       fields =
         '<div class="form-grid">' +
@@ -1515,6 +1549,7 @@
       '<button class="btn btn-sm btn-primary" data-action="save-tunnel">保存设置</button>' +
       "</div>" +
       "</div>" +
+      renderOwnerAuth(snapshot) +
       renderRuntime(snapshot, runtimeDirty) +
       '<div class="section">' +
       '<div class="section-head">' +
@@ -1700,112 +1735,391 @@
   }
 
   /* ---------------------------------------------------------------- render: logs + oauth */
+  var CLIENT_STATUS = {
+    active: { label: "可用", cls: "badge-green" },
+    refreshable: { label: "仅 refresh", cls: "badge-amber" },
+    expired: { label: "已失效", cls: "badge-red" },
+    pending: { label: "未完成授权", cls: "badge-neutral" }
+  };
+
+  function clientStatusMeta(status) {
+    return CLIENT_STATUS[status] || CLIENT_STATUS.pending;
+  }
+
+  function clientActivity(client) {
+    return client.lastUsedAt || client.lastAuthorizedAt || client.createdAt || 0;
+  }
+
+  function renderTokenChips(tokens) {
+    if (!tokens.length) {
+      return '<div class="token-empty">暂无令牌</div>';
+    }
+    return (
+      '<div class="token-chips">' +
+      tokens
+        .slice()
+        .sort(function (a, b) {
+          return (a.tokenType === "access" ? 0 : 1) - (b.tokenType === "access" ? 0 : 1);
+        })
+        .map(function (token) {
+          return (
+            '<span class="token-chip' +
+            (token.expired ? " expired" : "") +
+            '">' +
+            '<span class="type-badge">' +
+            esc(token.tokenType || "access") +
+            "</span>" +
+            '<span class="token-prefix" title="' +
+            esc(token.tokenId) +
+            '">' +
+            esc(token.tokenPrefix || "—") +
+            "</span>" +
+            '<span class="token-sep">·</span>' +
+            '<span class="token-expiry">' +
+            esc(tokenExpiry(token)) +
+            "</span>" +
+            "</span>"
+          );
+        })
+        .join("") +
+      "</div>"
+    );
+  }
+
+  function renderAuthorizedClient(client, tokens) {
+    var meta = clientStatusMeta(client.status);
+    var name = client.clientName || "未命名客户端";
+    var authorizedAt = client.lastAuthorizedAt || client.createdAt;
+    var usage = client.lastUsedAt ? fmtDate(client.lastUsedAt) : "从未使用";
+    return (
+      '<div class="client-row grant-row">' +
+      '<span class="client-avatar">' +
+      icon("key") +
+      "</span>" +
+      '<div class="client-main">' +
+      '<div class="client-line">' +
+      '<span class="client-name">' +
+      esc(name) +
+      "</span>" +
+      '<span class="badge ' +
+      meta.cls +
+      '">' +
+      meta.label +
+      "</span>" +
+      '<span class="client-id" title="' +
+      esc(client.clientId) +
+      '">' +
+      esc(shortId(client.clientId)) +
+      "</span>" +
+      "</div>" +
+      '<div class="token-meta">' +
+      "<span>授权 " +
+      esc(fmtDate(authorizedAt)) +
+      "</span>" +
+      '<span class="sep"></span>' +
+      "<span>最近使用 " +
+      esc(usage) +
+      "</span>" +
+      "</div>" +
+      renderTokenChips(tokens) +
+      "</div>" +
+      '<div class="client-actions">' +
+      '<button class="btn btn-sm btn-danger-ghost" data-action="revoke-client" data-client-id="' +
+      esc(client.clientId) +
+      '" data-client-name="' +
+      esc(name) +
+      '" title="吊销该客户端的全部令牌">吊销</button>' +
+      '<button class="btn btn-sm btn-ghost" data-action="delete-client" data-client-id="' +
+      esc(client.clientId) +
+      '" data-client-name="' +
+      esc(name) +
+      '" data-pending="0" title="删除客户端注册记录">移除</button>' +
+      "</div>" +
+      "</div>"
+    );
+  }
+
+  function renderPendingClient(client) {
+    var name = client.clientName || "未命名客户端";
+    return (
+      '<div class="client-row pending-row">' +
+      '<span class="client-avatar">' +
+      icon("key") +
+      "</span>" +
+      '<div class="client-main">' +
+      '<div class="client-line">' +
+      '<span class="client-name">' +
+      esc(name) +
+      "</span>" +
+      '<span class="badge badge-neutral">未完成授权</span>' +
+      '<span class="client-id" title="' +
+      esc(client.clientId) +
+      '">' +
+      esc(shortId(client.clientId)) +
+      "</span>" +
+      "</div>" +
+      '<div class="token-meta">' +
+      "<span>" +
+      esc(fmtDate(client.createdAt)) +
+      " 注册，未拿到任何令牌</span>" +
+      "</div>" +
+      "</div>" +
+      '<div class="client-actions">' +
+      '<button class="btn btn-sm btn-ghost" data-action="delete-client" data-client-id="' +
+      esc(client.clientId) +
+      '" data-client-name="' +
+      esc(name) +
+      '" data-pending="1" title="移除这条未完成的注册记录">移除</button>' +
+      "</div>" +
+      "</div>"
+    );
+  }
+
+  function renderOwnerAuth(snapshot) {
+    var owner = snapshot.ownerAuth || {};
+    var state = owner.configured ? "已设置" : "待设置";
+    return '<section class="oauth-card owner-auth-card">' +
+      '<div class="oauth-card-head"><span class="owner-card-title">' + icon("shield") + '远程登录</span>' +
+      '<span class="owner-state' + (owner.configured ? " ready" : "") + '"><span></span>' + state + '</span></div>' +
+      '<div class="owner-auth-body">' +
+      (owner.configured
+        ? '<div class="owner-summary"><div><span>账号</span><strong>' + esc(owner.username) + '</strong></div><div><span>两步验证</span><strong>' + (owner.totpEnabled ? "已开启" : "未开启") + '</strong></div></div>' +
+          '<div class="owner-auth-actions"><button class="btn btn-sm btn-secondary" data-action="owner-change-password">' + icon("key") + '修改密码</button>' +
+          (owner.totpEnabled ? '<button class="btn btn-sm btn-secondary" data-action="owner-disable-totp">关闭两步验证</button>' : '<button class="btn btn-sm btn-secondary" data-action="owner-begin-totp">' + icon("shield") + '绑定两步验证</button>') + '</div>'
+        : '<div class="owner-intro"><span class="owner-emblem">' + icon("lock") + '</span><div><strong>创建远程账号</strong><p>设置一次后，即可在手机或其他设备上登录并批准 MCP 授权。</p></div></div>' +
+          '<button class="btn btn-sm btn-primary owner-setup-button" data-action="owner-setup">设置账号密码 ' + icon("arrow-right") + '</button>') +
+      '</div></section>';
+  }
+
+  function renderRemoteClients(snapshot) {
+    var clients = Array.isArray(snapshot.remoteClients) ? snapshot.remoteClients : [];
+    var now = Date.now();
+    return '<section class="oauth-card owner-auth-card"><div class="oauth-card-head"><span class="owner-card-title">' + icon("link") + '已授权客户端</span><span class="count">' +
+      clients.length + '</span></div><div class="owner-connections">' +
+      (clients.map(function (client) {
+        var active = client.accessExpiresAt > now;
+        var renewable = client.refreshExpiresAt > now;
+        var status = active ? "可用" : renewable ? "可刷新" : "需重新连接";
+        var id = esc(client.consentId);
+        var expiry = function (t) { return t ? esc(fmtDate(t)) + (t <= now ? " 已过期" : " 到期") : "无有效令牌"; };
+        var action = function (kind, label) {
+          return '<button class="btn btn-sm btn-danger-ghost" data-action="' + kind + '-remote-client" data-consent-id="' + id +
+            '" data-client-name="' + esc(client.name) + '">' + label + '</button>';
+        };
+        return '<div class="owner-client-row"><span class="owner-client-icon">' + icon("terminal") + '</span><div class="owner-client-details">' +
+          '<div class="owner-client-title"><strong>' + esc(client.name) + '</strong><span class="badge ' + (active ? "badge-green" : "") + '">' + status + '</span></div>' +
+          '<div class="owner-activity"><span>授权 ' + esc(fmtDate(client.grantedAt)) + '</span><span>最近使用 ' + (client.lastUsedAt ? esc(fmtDate(client.lastUsedAt)) : "暂无记录") + '</span></div>' +
+          '<div class="owner-activity"><span>访问令牌 ' + expiry(client.accessExpiresAt) + '</span><span>刷新令牌 ' + expiry(client.refreshExpiresAt) + '</span></div>' +
+          '<div class="owner-client-id">' + esc(client.clientId) + '</div></div><div class="owner-actions">' +
+          action("revoke","吊销") + action("remove","移除") + '</div></div>';
+      }).join("") || '<div class="list-empty owner-empty">暂无已授权客户端</div>') + '</div></section>';
+  }
+
+  function ownerField(name, label, type, autocomplete, hint) {
+    var attributes = "";
+    if (name === "username") attributes = ' maxlength="64" minlength="3" autocapitalize="none" spellcheck="false"';
+    if (type === "password") attributes = ' maxlength="1024"';
+    if (autocomplete === "new-password") attributes += ' minlength="12"';
+    if (name === "code") attributes = ' inputmode="numeric" pattern="[0-9]{6}" maxlength="6"';
+    return '<label class="field owner-form-field"><span class="field-label">' + esc(label) +
+      '</span><input class="input" data-owner-field="' + esc(name) + '" type="' + esc(type) +
+      '" autocomplete="' + esc(autocomplete || "off") + '"' + attributes + ' required>' +
+      (hint ? '<span class="owner-field-hint">' + esc(hint) + '</span>' : '') + '</label>';
+  }
+
+  function openOwnerForm(title, message, fields, onSubmit, extra, confirmLabel) {
+    if (!ensureInteractive() || ui.busy) return;
+    openConfirm({ title: title, message: message, confirmLabel: confirmLabel || "确认", danger: false, onConfirm: onSubmit });
+    els.modal.classList.add("owner-modal");
+    els.modalBody.innerHTML = '<div class="owner-form-intro"><span class="owner-emblem">' + icon("shield") + '</span><p>' + esc(message || "") + '</p></div>' +
+      (extra || "") + '<div class="owner-form-fields">' + fields + '</div>';
+    ui.confirm.collect = function () {
+      var result = {};
+      var inputs = els.modalBody.querySelectorAll("[data-owner-field]");
+      var confirmation = els.modalBody.querySelector('[data-owner-field="confirm"]');
+      if (confirmation) confirmation.setCustomValidity("");
+      for (var i = 0; i < inputs.length; i++) {
+        var input = inputs[i];
+        if (!input.reportValidity()) return null;
+        result[input.getAttribute("data-owner-field")] = input.value;
+      }
+      if (confirmation && result.password !== result.confirm) {
+        confirmation.setCustomValidity("两次密码不一致");
+        confirmation.reportValidity();
+        return null;
+      }
+      return result;
+    };
+    els.modalBody.querySelectorAll('[data-owner-field="password"], [data-owner-field="confirm"]').forEach(function (field) {
+      field.addEventListener("input", function () {
+        var confirm = els.modalBody.querySelector('[data-owner-field="confirm"]');
+        if (confirm) confirm.setCustomValidity("");
+      });
+    });
+    setTimeout(function(){ var first = els.modalBody.querySelector("[data-owner-field]"); if (first) first.focus(); }, 35);
+  }
+
+
+  async function ownerCommand(command, args, success) {
+    if (ui.busy) return;
+    ui.busy=command;
+    try {
+      var result=await ipc(command,args);
+      if(success) showToast(success,"success");
+      await pullState(true);
+      return result;
+    } catch(err) {
+      showToast("操作失败：" + errorMessage(err),"error");
+      return null;
+    } finally {
+      ui.busy=null;
+      renderAll();
+    }
+  }
+
+  function setupOwner() {
+    openOwnerForm("设置远程账号","仅在此设备创建账号，之后可在外网浏览器登录。",ownerField("username","账号","text","username","3–64 个英文字母、数字或 . _ - @") +
+      ownerField("password","密码","password","new-password","至少 12 个字符，建议使用独立强密码") + ownerField("confirm","再次输入密码","password","new-password"),function (v) {
+      if(v.password!==v.confirm){showToast("两次密码不一致","error");return;}
+      return ownerCommand("owner_setup",{username:v.username,password:v.password},"远程账号已设置");
+    }, "", "创建账号");
+  }
+  function changeOwnerPassword() {
+    openOwnerForm("修改远程密码","修改后现有浏览器登录会话将失效。",ownerField("current","当前密码","password","current-password")+
+      ownerField("password","新密码","password","new-password")+ownerField("confirm","再次输入新密码","password","new-password"),function(v){
+      if(v.password!==v.confirm){showToast("两次密码不一致","error");return;}
+      return ownerCommand("owner_change_password",{currentPassword:v.current,newPassword:v.password},"密码已更新");
+    });
+  }
+  function beginOwnerTotp() {
+    openOwnerForm("绑定两步验证","验证当前密码后，在验证器 App 中添加账户。",ownerField("password","当前密码","password","current-password"),async function(v){
+      var enrollment=await ownerCommand("owner_begin_totp",{password:v.password});
+      if(!enrollment)return;
+      openOwnerForm("确认两步验证","在验证器中手动添加 Airlock 账户，按时间生成 6 位验证码（SHA1，30 秒）。",
+        ownerField("code","验证码","text","one-time-code"),function(value){
+          return ownerCommand("owner_confirm_totp",{code:value.code},"两步验证已开启");
+        },'<label class="owner-key-label">绑定密钥（请勿分享）<textarea class="owner-key" rows="2" readonly spellcheck="false" autocapitalize="off" autocomplete="off">'+esc(enrollment.secret)+'</textarea></label>');
+    });
+  }
+  function disableOwnerTotp() {
+    openOwnerForm("关闭两步验证","关闭后需要重新登录。",ownerField("password","当前密码","password","current-password"),function(v){
+      return ownerCommand("owner_disable_totp",{password:v.password},"两步验证已关闭");
+    });
+  }
+
+
   function renderOAuth(snapshot) {
     var oauth = snapshot.oauth || {};
     var clients = Array.isArray(oauth.clients) ? oauth.clients : [];
     var tokens = Array.isArray(oauth.tokens) ? oauth.tokens : [];
-    var activeCount = typeof oauth.activeTokenCount === "number" ? oauth.activeTokenCount : tokens.length;
 
-    var clientRows = clients
+    var tokensByClient = {};
+    tokens.forEach(function (token) {
+      if (!token || !token.clientId) return;
+      if (!tokensByClient[token.clientId]) tokensByClient[token.clientId] = [];
+      tokensByClient[token.clientId].push(token);
+    });
+
+    // Older snapshots have no `status`; derive it the same way the backend does.
+    var withStatus = clients.map(function (client) {
+      if (client.status) return client;
+      var own = tokensByClient[client.clientId] || [];
+      var hasActiveAccess = own.some(function (token) {
+        return token.tokenType === "access" && !token.expired;
+      });
+      var hasRefresh = own.some(function (token) {
+        return token.tokenType === "refresh";
+      });
+      var derived = hasActiveAccess
+        ? "active"
+        : hasRefresh
+          ? "refreshable"
+          : own.length || client.lastAuthorizedAt
+            ? "expired"
+            : "pending";
+      return Object.assign({}, client, { status: derived });
+    });
+
+    var authorized = withStatus
+      .filter(function (client) {
+        return client.status !== "pending";
+      })
+      .sort(function (a, b) {
+        return clientActivity(b) - clientActivity(a);
+      });
+    var pending = withStatus
+      .filter(function (client) {
+        return client.status === "pending";
+      })
+      .sort(function (a, b) {
+        return (b.createdAt || 0) - (a.createdAt || 0);
+      });
+    var usable =
+      typeof oauth.usableClientCount === "number"
+        ? oauth.usableClientCount
+        : withStatus.filter(function (client) {
+            return client.status === "active" || client.status === "refreshable";
+          }).length;
+
+    var authorizedRows = authorized
       .map(function (client) {
-        return (
-          '<div class="client-row">' +
-          '<span class="client-avatar">' +
-          icon("key") +
-          "</span>" +
-          '<div class="client-main">' +
-          '<div class="client-name">' +
-          esc(client.clientName || "未命名客户端") +
-          "</div>" +
-          '<div class="client-id" title="' +
-          esc(client.clientId) +
-          '">' +
-          esc(client.clientId) +
-          "</div>" +
-          "</div>" +
-          '<span class="client-time" title="' +
-          esc(fmtDate(client.createdAt)) +
-          '">' +
-          esc(fmtDate(client.createdAt)) +
-          "</span>" +
-          "</div>"
-        );
+        return renderAuthorizedClient(client, tokensByClient[client.clientId] || []);
       })
       .join("");
 
-    var tokenRows = tokens
-      .map(function (token) {
-        var expired = Boolean(token.expired);
-        return (
-          '<div class="token-row' +
-          (expired ? " expired" : "") +
-          '">' +
-          '<div class="token-main">' +
-          '<div class="token-line">' +
-          '<span class="token-prefix" title="' +
-          esc(token.tokenId) +
-          '">' +
-          esc(token.tokenPrefix || "—") +
-          "</span>" +
-          '<span class="type-badge">' +
-          esc(token.tokenType || "access") +
-          "</span>" +
-          (expired ? '<span class="badge badge-red">已过期</span>' : "") +
-          "</div>" +
-          '<div class="token-meta">' +
-          "<span>" +
-          esc(shortId(token.clientId) || "未知客户端") +
-          "</span>" +
-          '<span class="sep"></span>' +
-          "<span>" +
-          esc(token.scope || "mcp:tools") +
-          "</span>" +
-          '<span class="sep"></span>' +
-          "<span>" +
-          esc(tokenExpiry(token)) +
-          "</span>" +
-          "</div>" +
-          "</div>" +
-          '<button class="btn btn-danger-ghost token-revoke" data-action="revoke-token" data-token-id="' +
-          esc(token.tokenId) +
-          '" title="吊销此 Token">吊销</button>' +
-          "</div>"
-        );
-      })
-      .join("");
+    var pendingBlock = pending.length
+      ? '<details class="oauth-pending">' +
+        '<summary class="oauth-pending-head">' +
+        "<span>未完成授权</span>" +
+        '<span class="count">' +
+        pending.length +
+        "</span>" +
+        '<span class="pending-hint">只注册未拿到令牌，可安全清理</span>' +
+        "</summary>" +
+        '<div class="oauth-list">' +
+        pending.map(renderPendingClient).join("") +
+        "</div>" +
+        '<div class="oauth-pending-foot">' +
+        '<button class="btn btn-sm btn-ghost" data-action="cleanup-unused">清理全部 ' +
+        pending.length +
+        " 个未完成客户端</button>" +
+        "</div>" +
+        "</details>"
+      : "";
 
     return (
       '<div class="oauth">' +
+      renderRemoteClients(snapshot) +
+      '<details class="legacy-auth" id="legacyAuth"' + (ui.legacyOpen ? ' open' : '') + '><summary>高级设置 · 本机旧版授权</summary>' +
       '<div class="section-head">' +
-      '<span class="section-title">OAuth 授权</span>' +
-      '<span class="section-note">' +
-      clients.length +
-      " 个客户端 · " +
-      esc(activeCount) +
-      " 个活跃 Token</span>" +
-      "</div>" +
-      '<div class="oauth-grid">' +
-      '<div class="oauth-card">' +
-      '<div class="oauth-card-head"><span>已授权客户端</span><span class="count">' +
-      clients.length +
-      "</span></div>" +
-      '<div class="oauth-list">' +
-      (clientRows ||
-        '<div class="list-empty">暂无已授权客户端<br><span>应用发起 OAuth 连接后出现在这里</span></div>') +
-      "</div>" +
+      '<span class="section-title">仅限本机 127.0.0.1</span>' +
+      '<span class="section-note">已授权 ' +
+      authorized.length +
+      " · 待完成 " +
+      pending.length +
+      " · 可用会话 " +
+      esc(usable) +
+      "</span>" +
       "</div>" +
       '<div class="oauth-card">' +
-      '<div class="oauth-card-head"><span>Token</span>' +
-      '<button class="btn btn-danger-ghost" data-action="revoke-all"' +
+      '<div class="oauth-card-head">' +
+      "<span>本机客户端</span>" +
+      '<div class="oauth-card-tools">' +
+      '<span class="count">' +
+      authorized.length +
+      "</span>" +
+      '<button class="btn btn-sm btn-danger-ghost" data-action="revoke-all"' +
       (tokens.length ? "" : " disabled") +
-      ">吊销全部</button></div>" +
-      '<div class="oauth-list">' +
-      (tokenRows ||
-        '<div class="list-empty">暂无 Token<br><span>完成一次授权后即可看到签发记录</span></div>') +
+      ">吊销全部本机授权</button>" +
       "</div>" +
       "</div>" +
+      '<div class="oauth-list oauth-list-tall">' +
+      (authorizedRows ||
+        '<div class="list-empty">暂无已授权客户端<br><span>客户端发起 OAuth 连接并允许后出现在这里</span></div>') +
       "</div>" +
-      "</div>"
+      "</div>" +
+      pendingBlock +
+      "</details></div>"
     );
   }
 
@@ -1924,7 +2238,9 @@
       config: ui.snapshot.config,
       tunnelConfig: ui.snapshot.tunnelConfig,
       binaries: ui.snapshot.binaries,
-      oauth: ui.snapshot.oauth
+      oauth: ui.snapshot.oauth,
+      ownerAuth: ui.snapshot.ownerAuth,
+      remoteClients: ui.snapshot.remoteClients
     });
   }
 
@@ -1949,6 +2265,10 @@
       attachRuntimeDetails();
     } else {
       els.panelBody.innerHTML = renderLogs(snapshot);
+      var legacy = document.getElementById("legacyAuth");
+      if (legacy) legacy.addEventListener("toggle", function () {
+        if (legacy.isConnected) ui.legacyOpen = legacy.open;
+      });
       renderLogConsole(true);
     }
     syncDirtyUI();
@@ -2229,7 +2549,7 @@
         return null;
       }
       if (cloudflareToken) patch.cloudflareToken = cloudflareToken;
-      patch.fixedUrl = String(ui.draft.tunnel.cfUrl || "").trim();
+      patch.fixedUrl = ""; // Legacy settings no longer determine the OAuth issuer.
     } else if (mode === "ngrok") {
       var ngrokToken = String(ui.draft.tunnel.ngrokToken || "").trim();
       if (!ngrokToken && !tunnelConfig.hasNgrokAuthToken) {
@@ -2333,6 +2653,7 @@
       return;
     }
     if (ui.update.checking || ui.update.installing) return;
+    ui.update.progress = null;
     ui.update.checking = true;
     renderHeader();
     try {
@@ -2356,10 +2677,21 @@
     }
   }
 
-  async function installUpdate() {
+  async function installUpdate(confirmedVersion) {
     if (!ensureInteractive()) return;
     var info = ui.update.info;
-    if (ui.update.installing || !info || !info.downloadUrl || !info.assetName) return;
+    if (ui.update.checking || ui.update.installing || !info || !info.hasUpdate) return;
+    var signedMac = info.installMode === "signed-mac";
+    if (signedMac && confirmedVersion !== info.latestVersion) {
+      openConfirm({
+        title: "安装 Airlock v" + info.latestVersion + " 并重启？",
+        message: "重启会短暂断开 MCP 和隧道，正在执行的任务可能中断。请在任务结束后安装。",
+        confirmLabel: "安装并重启", danger: false,
+        onConfirm: function () { return installUpdate(info.latestVersion); }
+      });
+      return;
+    }
+    if (!signedMac && (!info.downloadUrl || !info.assetName)) return;
     ui.update.installing = true;
     ui.update.error = "";
     ui.update.progress = {
@@ -2367,14 +2699,14 @@
       downloaded: 0,
       total: info.assetSize || null,
       percent: 0,
-      message: "正在准备下载…"
+      message: signedMac ? "正在安装更新…" : "正在准备下载…"
     };
     renderHeader();
     renderHero(true);
     try {
       await ipc("install_update", {
-        downloadUrl: info.downloadUrl,
-        assetName: info.assetName,
+        downloadUrl: signedMac ? "" : info.downloadUrl,
+        assetName: signedMac ? info.latestVersion : info.assetName,
         installMode: info.installMode || "manual"
       });
     } catch (err) {
@@ -2474,12 +2806,114 @@
     var tokens = ui.snapshot.oauth.tokens || [];
     if (!tokens.length) return;
     openConfirm({
-      title: "吊销全部 Token？",
-      message: "所有已连接的 MCP 客户端会立即断开，下次使用时需要重新发起 OAuth 授权。",
+      title: "吊销全部本机旧版授权？",
+      message: "仅影响使用本机旧版 OAuth 的客户端。远程授权不受影响。",
       confirmLabel: "全部吊销",
       danger: true,
       onConfirm: function () {
         return revokeTokens(null);
+      }
+    });
+  }
+
+  async function revokeClientTokens(clientId, label) {
+    if (!ensureInteractive()) return;
+    if (ui.busy) return;
+    ui.busy = "revoke_client";
+    loadSeq += 1;
+    try {
+      var result = await ipc("revoke_client", { clientId: clientId });
+      var deleted = result && typeof result.deleted === "number" ? result.deleted : 0;
+      showToast(
+        deleted ? "已吊销「" + label + "」的 " + deleted + " 个令牌" : "「" + label + "」没有需要吊销的令牌",
+        "success"
+      );
+      await pullState(true);
+    } catch (err) {
+      showToast("吊销失败：" + errorMessage(err), "error");
+    } finally {
+      ui.busy = null;
+      renderAll();
+    }
+  }
+
+  async function removeClient(clientId, label, isPending) {
+    if (!ensureInteractive()) return;
+    if (ui.busy) return;
+    ui.busy = "delete_client";
+    loadSeq += 1;
+    try {
+      var result = await ipc("delete_client", { clientId: clientId });
+      var deleted = result && typeof result.deleted === "number" ? result.deleted : 0;
+      showToast(
+        deleted
+          ? (isPending ? "已清理未完成客户端「" + label + "」" : "已移除客户端「" + label + "」")
+          : "客户端不存在或已被移除",
+        "success"
+      );
+      await pullState(true);
+    } catch (err) {
+      showToast("移除失败：" + errorMessage(err), "error");
+    } finally {
+      ui.busy = null;
+      renderAll();
+    }
+  }
+
+  async function cleanupUnusedClients() {
+    if (!ensureInteractive()) return;
+    if (ui.busy) return;
+    ui.busy = "cleanup_unused_clients";
+    loadSeq += 1;
+    try {
+      var result = await ipc("cleanup_unused_clients", {});
+      var deleted = result && typeof result.deleted === "number" ? result.deleted : 0;
+      showToast(deleted ? "已清理 " + deleted + " 个未完成客户端" : "没有需要清理的客户端", "success");
+      await pullState(true);
+    } catch (err) {
+      showToast("清理失败：" + errorMessage(err), "error");
+    } finally {
+      ui.busy = null;
+      renderAll();
+    }
+  }
+
+  function confirmRevokeClient(clientId, label) {
+    if (!clientId) return;
+    openConfirm({
+      title: "吊销「" + label + "」的授权？",
+      message: "该客户端的访问令牌和刷新令牌会立即失效，下次使用需要重新发起 OAuth 授权。",
+      confirmLabel: "吊销授权",
+      danger: true,
+      onConfirm: function () {
+        return revokeClientTokens(clientId, label);
+      }
+    });
+  }
+
+  function confirmDeleteClient(clientId, label, isPending) {
+    if (!clientId) return;
+    openConfirm({
+      title: (isPending ? "移除未完成客户端「" : "移除客户端「") + label + "」？",
+      message: isPending
+        ? "将删除这条未完成授权的注册记录，不影响其他客户端，删除后不可恢复。"
+        : "将删除该客户端的注册记录，并同时吊销它的全部令牌，删除后不可恢复。",
+      confirmLabel: "移除",
+      danger: true,
+      onConfirm: function () {
+        return removeClient(clientId, label, isPending);
+      }
+    });
+  }
+
+  function confirmCleanupUnused(count) {
+    openConfirm({
+      title: "清理 " + count + " 个未完成客户端？",
+      message: "这些客户端只完成了动态注册、从未成功拿到令牌，清理后不可恢复；已授权的客户端不受影响。",
+      confirmLabel: "全部清理",
+      danger: true,
+      onConfirm: function () {
+        return cleanupUnusedClients();
       }
     });
   }
@@ -2607,9 +3041,57 @@
       case "set-log-source":
         setLogSource(element.getAttribute("data-source"));
         break;
+      case "owner-setup": setupOwner(); break;
+      case "owner-change-password": changeOwnerPassword(); break;
+      case "owner-begin-totp": beginOwnerTotp(); break;
+      case "owner-disable-totp": disableOwnerTotp(); break;
+      case "remove-remote-client":
+      case "revoke-remote-client": {
+        var consentId = element.getAttribute("data-consent-id");
+        var removeRemote = element.getAttribute("data-action") === "remove-remote-client";
+        var clientLabel = element.getAttribute("data-client-name") || "客户端";
+        openConfirm({
+          title: (removeRemote ? "移除 " : "吊销 ") + clientLabel + "？",
+          message: removeRemote ? "将吊销远程授权并删除注册记录。下次可能需要在客户端重新创建连接。" : "访问令牌和刷新令牌将立即失效。保留注册记录，下次连接需要重新授权。",
+          confirmLabel: removeRemote ? "移除" : "吊销", danger: true,
+          onConfirm: function () { return ownerCommand("revoke_remote_client", {consentId: consentId, remove: removeRemote}, removeRemote ? "客户端已移除" : "授权已吊销"); }
+        });
+        break;
+      }
       case "revoke-all":
         confirmRevokeAll();
         break;
+      case "revoke-client":
+        confirmRevokeClient(
+          element.getAttribute("data-client-id"),
+          element.getAttribute("data-client-name") || "客户端"
+        );
+        break;
+      case "delete-client":
+        confirmDeleteClient(
+          element.getAttribute("data-client-id"),
+          element.getAttribute("data-client-name") || "客户端",
+          element.getAttribute("data-pending") === "1"
+        );
+        break;
+      case "cleanup-unused": {
+        var oauth = (ui.snapshot && ui.snapshot.oauth) || {};
+        var pendingCount;
+        if (typeof oauth.pendingClientCount === "number") {
+          pendingCount = oauth.pendingClientCount;
+        } else {
+          var oauthClients = Array.isArray(oauth.clients) ? oauth.clients : [];
+          var oauthTokens = Array.isArray(oauth.tokens) ? oauth.tokens : [];
+          pendingCount = oauthClients.filter(function (client) {
+            var hasToken = oauthTokens.some(function (token) {
+              return token.clientId === client.clientId;
+            });
+            return !hasToken && !client.lastAuthorizedAt;
+          }).length;
+        }
+        if (pendingCount > 0) confirmCleanupUnused(pendingCount);
+        break;
+      }
       case "revoke-token":
         revokeTokens(element.getAttribute("data-token-id"));
         break;
@@ -2712,8 +3194,13 @@
         closeConfirm();
         return;
       }
+      if (event.key === "Enter" && els.modal.classList.contains("owner-modal") && event.target.matches("input[data-owner-field]")) {
+        event.preventDefault();
+        acceptConfirm();
+        return;
+      }
       if (event.key !== "Tab") return;
-      var focusable = els.modal.querySelectorAll("button:not(:disabled)");
+      var focusable = els.modal.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href]");
       if (!focusable.length) return;
       var first = focusable[0];
       var last = focusable[focusable.length - 1];
@@ -2786,6 +3273,11 @@
     setTimeout(function () {
       checkForUpdates(true);
     }, 3000);
+    setInterval(function () {
+      if (ui.snapshot && ui.snapshot.platform === "macos" && !(ui.update.info && ui.update.info.hasUpdate)) {
+        checkForUpdates(true);
+      }
+    }, 6 * 60 * 60 * 1000);
     setInterval(function () {
       if (document.visibilityState !== "visible") return;
       if (ui.busy || ui.picking || ui.installing) return;

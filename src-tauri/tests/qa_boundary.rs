@@ -21,8 +21,16 @@ mod audit;
 mod config;
 #[path = "../src/db.rs"]
 mod db;
+#[path = "../src/embedded_oauth.rs"]
+mod embedded_oauth;
 #[path = "../src/mcp_server.rs"]
 mod mcp_server;
+#[path = "../src/oauth_storage.rs"]
+mod oauth_storage;
+#[path = "../src/owner_auth.rs"]
+mod owner_auth;
+#[path = "../src/owner_web.rs"]
+mod owner_web;
 #[path = "../src/state.rs"]
 mod state;
 #[path = "../src/tools.rs"]
@@ -170,6 +178,7 @@ fn seed_access_token(state: &AppState, token: &str, expires_at: i64) {
             scope: "mcp:tools".into(),
             expires_at: Some(expires_at),
             created_at: config::now_ms(),
+            last_used_at: None,
         })
         .unwrap();
 }
@@ -356,7 +365,11 @@ fn qa_tools_path_guard_end_to_end() {
         &json!({"command": "pwd", "cwd": f.outside_file.to_string_lossy()}),
     );
     assert!(denied_abs.is_error, "{}", denied_abs.text);
-    assert!(denied_abs.text.contains("Access denied"), "{}", denied_abs.text);
+    assert!(
+        denied_abs.text.contains("Access denied"),
+        "{}",
+        denied_abs.text
+    );
 
     let denied_prefix = tools::call(
         &cfg,
@@ -364,14 +377,14 @@ fn qa_tools_path_guard_end_to_end() {
         &json!({"command": "pwd", "cwd": f.evil_file.to_string_lossy()}),
     );
     assert!(denied_prefix.is_error, "{}", denied_prefix.text);
-    assert!(denied_prefix.text.contains("Access denied"), "{}", denied_prefix.text);
+    assert!(
+        denied_prefix.text.contains("Access denied"),
+        "{}",
+        denied_prefix.text
+    );
 
     // Legit workspace still works end-to-end through bash.
-    let ran = tools::call(
-        &cfg,
-        "bash",
-        &json!({"command": "echo inside-only"}),
-    );
+    let ran = tools::call(&cfg, "bash", &json!({"command": "echo inside-only"}));
     assert!(!ran.is_error, "{}", ran.text);
     assert!(ran.text.contains("inside-only"), "{}", ran.text);
 
@@ -784,6 +797,36 @@ async fn qa_mcp_requires_bearer_and_returns_www_authenticate() {
 }
 
 #[tokio::test]
+async fn qa_oauth_endpoints_return_404_when_auth_disabled() {
+    let f = fixture();
+    let state = Arc::clone(&f.state);
+    let mut cfg = cfg_for(&f);
+    cfg.auth_enabled = false;
+    state.replace_config(cfg);
+
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+        "/mcp/.well-known/openid-configuration",
+        "/oauth/register",
+        "/oauth/authorize",
+        "/oauth/token",
+    ] {
+        let resp = send(&state, "GET", path, "", "", &[]).await;
+        assert_eq!(resp.status, StatusCode::NOT_FOUND, "path {path}");
+    }
+
+    let ok = rpc(
+        &state,
+        json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
+        None,
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn qa_mcp_initialize_notifications_ping_and_exact_tool_list() {
     let f = fixture();
     let state = Arc::clone(&f.state);
@@ -889,6 +932,15 @@ async fn qa_mcp_bash_tool_call_guards_and_removed_tools() {
     // Removed tools are rejected as unknown.
     let removed = call("read_file", json!({"filePath":"a.txt"})).await;
     assert_eq!(removed.json()["error"]["code"], -32602);
+
+    // Server log must include tool arguments, escaping newlines into one line.
+    let multiline = call("bash", json!({"command":"echo a\necho b"})).await;
+    assert!(!tool_is_error(&multiline), "{}", multiline.body);
+    let logs = state.snapshot().server.logs.join("\n");
+    assert!(
+        logs.contains(r#"MCP tools/call bash {"command":"echo a\necho b"}"#),
+        "server log missing bash arguments: {logs}"
+    );
 }
 
 #[tokio::test]
@@ -918,10 +970,7 @@ async fn qa_mcp_batch_unknown_method_and_parse_error() {
         .as_str()
         .unwrap()
         .contains("resources/list"));
-    assert_eq!(
-        responses[2]["result"]["tools"].as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(responses[2]["result"]["tools"].as_array().unwrap().len(), 1);
 
     let invalid = send(
         &state,
@@ -1041,7 +1090,7 @@ fn qa_corrupt_config_and_tunnel_files_do_not_crash() {
     assert!(!cfg.workspaces.is_empty());
 
     let (tunnel, _) = config::load_tunnel_config(dir.path());
-    assert_eq!(tunnel.mode, config::TunnelMode::Quick);
+    assert_eq!(tunnel.mode, config::TunnelMode::Named);
     assert!(tunnel.cloudflare_token.is_empty());
     assert!(tunnel.ngrok_auth_token.is_empty());
 

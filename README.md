@@ -47,10 +47,10 @@ through a **single bash shell tool** to the AI clients you trust — no Node.js 
 | | |
 | :--- | :--- |
 | 🐚 **单个跨平台 MCP 工具** | `bash` —— 执行 Shell 命令，`workspace` / `cwd` 受工作区白名单约束 |
-| 🔐 **OAuth 2.1 + PKCE** | 动态客户端注册（RFC 7591）、RFC 8414 / RFC 9728 自动发现、`S256` 与 `plain`、refresh token、单条或全部吊销 |
+| 🔐 **OAuth 2.1 + PKCE** | 动态客户端注册（RFC 7591）、RFC 8414 / RFC 9728 自动发现、`S256` 与 `plain`、refresh 轮换（旧 access 即时失效）、按客户端聚合的授权卡片（可用 / 仅 refresh / 已失效 / 未完成）、未完成注册折叠 + 一键清理 |
 | 🛡 **路径白名单** | 词法规范化 + `canonicalize` 消解符号链接后再比对，Windows 忽略大小写；`../` 与越界绝对路径直接 `Access denied` |
 | 🐚 **跨平台 Shell** | Windows 自动探测 Git Bash → PowerShell，`CREATE_NO_WINDOW` + 进程树超时清理；macOS/Linux 使用 `$SHELL` 与独立进程组 |
-| 🌐 **隧道** | Cloudflare Quick（零配置）/ Named（Token + 固定域名）/ ngrok；日志自动把 Token 脱敏为 `***` |
+| 🌐 **隧道** | Cloudflare Named（只填 Token，自动识别固定域名）；日志自动把 Token 脱敏为 `***` |
 | 🖥 **系统托盘** | 显示窗口、复制 MCP URL、启动/停止全部、检查更新、退出；关闭窗口仅隐藏 |
 | 🚀 **启动设置** | 开机启动（登录后自动启动程序并运行服务与隧道）；默认启动隧道（打开应用即按当前默认隧道模式启动，默认开启） |
 | 🎨 **原生授权页** | 与主程序一致的 Linear 风格深浅自适应授权界面，所有动态内容 HTML 转义 |
@@ -102,7 +102,7 @@ npm run build        # 产出安装包（tauri build）
 
 ## 30 秒接入 · Connect in 30 seconds
 
-1. 打开 Airlock，在 **工作区** 中添加要开放的文件夹，保持「仅限白名单目录访问」开启。
+1. 打开 Airlock，在 **工作区** 中添加要开放的文件夹，可按需设置工作区白名单。公网接入需设置远程账号、开启 OAuth，在「隧道与接入」选择 Fixed 并保存 Tunnel Token。启动后自动识别指向本机 MCP 端口的唯一固定域名。
 2. 点击 **一键启动**，复制顶部的 MCP 地址：
    - 仅本地：`http://127.0.0.1:3334/mcp`
    - 公网隧道：`https://<your-tunnel-domain>/mcp`
@@ -219,7 +219,7 @@ git push origin v0.2.0
 ## 安全说明 · Security
 
 - 服务默认只监听 `127.0.0.1`，公网访问必须由你主动开启隧道
-- 默认强制工作区白名单；请只添加确实需要开放的目录
+- 工作区白名单默认开启，可在桌面端按需关闭；请只添加确实需要开放的目录
 - `bash` 工具可以执行任意本机命令 —— **只授权给你完全信任的客户端**
 - 仓库与二进制中不包含任何预置 OAuth 客户端、密钥或个人信息
 - 隧道日志中的 Token 会被替换为 `***`，`tunnel.json` 在 Unix 上以 `0600` 落盘

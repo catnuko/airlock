@@ -1,8 +1,8 @@
-//! In-app software update checker and installer backed by GitHub Releases.
-//!
-//! Uses `ureq` directly against `catnuko/airlock` so updates work for both
-//! NSIS/MSI installers and portable executables without requiring a separate
-//! signing pipeline.
+//! Signed Tauri updates for installed macOS bundles. The legacy GitHub
+//! downloader remains available to portable and other platform builds.
+#[cfg(target_os = "macos")]
+#[path = "mac_update.rs"]
+pub mod mac_update;
 
 use crate::config::VERSION;
 use crate::state::AppState;

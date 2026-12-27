@@ -76,6 +76,11 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
 }
 
 async fn dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
+    // A tunnel reaches this loopback listener too. Never infer trust from the
+    // peer address, and never let forwarded host/proto select the issuer.
+    if !is_local_request(&state, request.headers()) {
+        return public_dispatch(state, request).await;
+    }
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let normalized_path = if path.len() > 1 {
@@ -129,7 +134,10 @@ async fn dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
     let (audit_mcp_method, audit_mcp_tool) = if !body.is_empty() {
         match serde_json::from_slice::<Value>(&body) {
             Ok(value) => {
-                let m = value.get("method").and_then(Value::as_str).map(str::to_string);
+                let m = value
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let t = value
                     .get("params")
                     .and_then(|p| p.get("name"))
@@ -151,11 +159,27 @@ async fn dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
         &audit_cf_country,
         &audit_cf_ray,
         &audit_ua,
-        if audit_session.is_empty() { None } else { Some(&audit_session) },
+        if audit_session.is_empty() {
+            None
+        } else {
+            Some(&audit_session)
+        },
         audit_mcp_method.as_deref(),
         audit_mcp_tool.as_deref(),
         &audit_len,
     );
+
+    // When authentication is disabled, do not advertise or serve OAuth endpoints:
+    // otherwise MCP clients discover OAuth metadata and still try to authorize.
+    if !state.config().auth_enabled
+        && (normalized_path.starts_with("/.well-known/oauth-")
+            || normalized_path.starts_with("/.well-known/openid-configuration")
+            || normalized_path == "/mcp/.well-known/openid-configuration"
+            || normalized_path.starts_with("/oauth/"))
+    {
+        state.push_server_log(format!("HTTP 404 (OAuth disabled): {method} {path}"));
+        return json_error(StatusCode::NOT_FOUND, "not_found", "OAuth is disabled");
+    }
 
     match (method.as_str(), normalized_path) {
         ("GET", "/") => json_response(
@@ -214,6 +238,156 @@ async fn dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
             json_error(StatusCode::NOT_FOUND, "not_found", "Unknown endpoint")
         }
     }
+}
+
+fn is_local_request(_state: &AppState, headers: &HeaderMap) -> bool {
+    if [
+        "cf-connecting-ip",
+        "cf-ray",
+        "cf-visitor",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "forwarded",
+    ]
+    .iter()
+    .any(|h| headers.contains_key(*h))
+    {
+        return false;
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    host.parse::<axum::http::uri::Authority>()
+        .is_ok_and(|a| matches!(a.host(), "127.0.0.1" | "localhost"))
+}
+
+async fn public_dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
+    let Some(web) = state.public_web() else {
+        return json_error(
+            StatusCode::MISDIRECTED_REQUEST,
+            "invalid_request",
+            "Unknown public origin",
+        );
+    };
+    let Ok(origin) = url::Url::parse(&web.oauth.issuer) else {
+        return json_error(
+            StatusCode::MISDIRECTED_REQUEST,
+            "invalid_request",
+            "Unknown public origin",
+        );
+    };
+    let expected = origin.host_str().unwrap_or_default();
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let expected = if let Some(port) = origin.port() {
+        format!("{expected}:{port}")
+    } else {
+        expected.to_string()
+    };
+    if !(host.eq_ignore_ascii_case(&expected)
+        || (origin.port().is_none() && host.eq_ignore_ascii_case(&format!("{expected}:443"))))
+    {
+        return json_error(
+            StatusCode::MISDIRECTED_REQUEST,
+            "invalid_request",
+            "Unknown public origin",
+        );
+    }
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    if method == Method::OPTIONS {
+        return empty_response(StatusCode::NO_CONTENT);
+    }
+    // Match the local access audit without recording cookies, authorization
+    // headers, OAuth form bodies, or query strings.
+    {
+        let hdr = |name: &str| {
+            request
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+        };
+        state.audit.access(
+            method.as_str(),
+            &path,
+            hdr("x-forwarded-for"),
+            hdr("cf-connecting-ip"),
+            hdr("cf-ipcountry"),
+            hdr("cf-ray"),
+            hdr("user-agent"),
+            None,
+            None,
+            None,
+            hdr("content-length"),
+        );
+    }
+    let response = if path == "/mcp" || path == "/mcp/" {
+        let token = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, v)| v.trim().to_string())
+            .unwrap_or_default();
+        if !web.oauth.authenticated(&token).await {
+            let mut response = json_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "A valid OAuth 2.1 bearer token is required",
+            );
+            let challenge = format!(
+                r#"Bearer resource_metadata="{}/.well-known/oauth-protected-resource/mcp", scope="{SCOPE}""#,
+                web.oauth.issuer
+            );
+            if let Ok(v) = HeaderValue::from_str(&challenge) {
+                response.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+            }
+            response
+        } else if !state.public_auth_ready() {
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "Remote access is unavailable",
+            )
+        } else {
+            match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
+                Ok(bytes) => {
+                    let _ = state.oauth_store.note_usage(&token);
+                    mcp_transport(&state, &method, &bytes)
+                },
+                Err(_) => json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "invalid_request",
+                    "Body too large",
+                ),
+            }
+        }
+    } else if path == "/" && method == Method::GET {
+        json_response(
+            StatusCode::OK,
+            &json!({"status":"ok","service":"Airlock","version":VERSION,"mcp_endpoint":web.oauth.resource}),
+        )
+    } else if !state.public_auth_ready() && path.starts_with("/oauth/") {
+        json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "Remote access is unavailable",
+        )
+    } else {
+        web.route(request).await
+    };
+    state.push_server_log(format!(
+        "Public HTTP {} {method} {path}",
+        response.status().as_u16()
+    ));
+    response
 }
 
 fn base_url(headers: &HeaderMap, port: u16) -> String {
@@ -433,7 +607,12 @@ fn register_client(state: &AppState, body: &[u8]) -> Resp {
         .get("token_endpoint_auth_method")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|method| matches!(*method, "none" | "client_secret_post" | "client_secret_basic"))
+        .filter(|method| {
+            matches!(
+                *method,
+                "none" | "client_secret_post" | "client_secret_basic"
+            )
+        })
         .unwrap_or("none")
         .to_string();
 
@@ -446,6 +625,7 @@ fn register_client(state: &AppState, body: &[u8]) -> Resp {
         response_types: vec!["code".into()],
         token_endpoint_auth_method,
         created_at: config::now_ms(),
+        last_authorized_at: None,
     };
 
     if let Err(err) = state.db.save_client(&client) {
@@ -863,6 +1043,7 @@ fn authorize_decision(state: &AppState, headers: &HeaderMap, body: &[u8]) -> Res
             response_types: vec!["code".into()],
             token_endpoint_auth_method: "none".into(),
             created_at: config::now_ms(),
+            last_authorized_at: None,
         };
         if let Err(err) = state.db.save_client(&client) {
             state.push_server_log(format!("Failed to record OAuth client {client_id}: {err}"));
@@ -994,8 +1175,8 @@ fn authenticate_client(state: &AppState, client_id: &str, client_secret: &str) -
         client.token_endpoint_auth_method.as_str(),
         "client_secret_basic" | "client_secret_post"
     ) {
-        let valid = !client_secret.is_empty()
-            && client.client_secret.as_deref() == Some(client_secret);
+        let valid =
+            !client_secret.is_empty() && client.client_secret.as_deref() == Some(client_secret);
         if !valid {
             return Err(token_error(
                 state,
@@ -1110,6 +1291,18 @@ fn exchange_code(state: &AppState, headers: &HeaderMap, params: &HashMap<String,
         }
     }
 
+    // A fresh authorization replaces any previous grant for this client, so
+    // stale token rows never pile up and only the latest pair stays usable.
+    if let Some(client_id) = record.client_id.as_deref().filter(|id| !id.is_empty()) {
+        let replaced = state.db.delete_client_tokens(client_id).unwrap_or(0);
+        let _ = state.db.mark_client_authorized(client_id, now);
+        if replaced > 0 {
+            state.push_server_log(format!(
+                "Replaced {replaced} previous OAuth token(s) for client {client_id}"
+            ));
+        }
+    }
+
     let access_token = random_hex(32);
     let refresh_token = random_hex(32);
     let expires_at = now + ACCESS_TOKEN_TTL_SECS * 1000;
@@ -1120,6 +1313,7 @@ fn exchange_code(state: &AppState, headers: &HeaderMap, params: &HashMap<String,
         scope: record.scope.clone(),
         expires_at: Some(expires_at),
         created_at: now,
+        last_used_at: None,
     }) {
         state.push_server_log(format!("Failed to persist access token: {err}"));
         return json_error(
@@ -1135,6 +1329,7 @@ fn exchange_code(state: &AppState, headers: &HeaderMap, params: &HashMap<String,
         scope: record.scope.clone(),
         expires_at: None,
         created_at: now,
+        last_used_at: None,
     }) {
         state.push_server_log(format!("Failed to persist refresh token: {err}"));
         return json_error(
@@ -1203,6 +1398,12 @@ fn refresh_token(state: &AppState, headers: &HeaderMap, params: &HashMap<String,
         );
     }
 
+    // Rotate: the previous access token stops working as soon as the client
+    // refreshes, keeping exactly one live access token per client.
+    if let Some(client_id) = record.client_id.as_deref().filter(|id| !id.is_empty()) {
+        let _ = state.db.delete_client_access_tokens(client_id);
+    }
+
     let access_token = random_hex(32);
     if let Err(err) = state.db.save_token(&TokenRecord {
         token: access_token.clone(),
@@ -1211,6 +1412,7 @@ fn refresh_token(state: &AppState, headers: &HeaderMap, params: &HashMap<String,
         scope: record.scope.clone(),
         expires_at: Some(now + ACCESS_TOKEN_TTL_SECS * 1000),
         created_at: now,
+        last_used_at: None,
     }) {
         state.push_server_log(format!("Failed to persist refreshed token: {err}"));
         return json_error(
@@ -1286,15 +1488,17 @@ fn mcp_endpoint(
             })
             .unwrap_or_default();
 
+        let now = config::now_ms();
         let authenticated = if token.is_empty() {
             false
         } else {
-            state
-                .db
-                .find_token(&token, "access", config::now_ms())
-                .ok()
-                .flatten()
-                .is_some()
+            match state.db.find_token(&token, "access", now) {
+                Ok(Some(_)) => {
+                    let _ = state.db.touch_token_used(&token, now);
+                    true
+                }
+                _ => false,
+            }
         };
 
         if !authenticated {
@@ -1325,6 +1529,10 @@ fn mcp_endpoint(
         }
     }
 
+    mcp_transport(state, method, body)
+}
+
+fn mcp_transport(state: &AppState, method: &Method, body: &[u8]) -> Resp {
     match *method {
         Method::OPTIONS => empty_response(StatusCode::NO_CONTENT),
         Method::DELETE => json_response(StatusCode::OK, &json!({})),
@@ -1455,7 +1663,10 @@ fn handle_rpc(state: &AppState, message: &Value) -> Option<Value> {
             } else if !tools::is_known(name) {
                 Err((-32602, format!("Unknown tool: {name}")))
             } else {
-                state.push_server_log(format!("MCP tools/call {name}"));
+                state.push_server_log(format!(
+                    "MCP tools/call {name}{args}",
+                    args = tool_args_preview(&arguments)
+                ));
                 let started = Instant::now();
                 let config: ServerConfig = state.config();
                 let result = tools::call(&config, name, &arguments);
@@ -1470,10 +1681,15 @@ fn handle_rpc(state: &AppState, message: &Value) -> Option<Value> {
                     &result.text,
                 );
                 if name == "bash" {
-                    let command = arguments.get("command").and_then(Value::as_str).unwrap_or("");
+                    let command = arguments
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     let cwd = arguments.get("cwd").and_then(Value::as_str).unwrap_or("");
                     let (exit_code, stdout_len) = parse_shell_result(&result.text);
-                    state.audit.shell(command, cwd, ok, exit_code, stdout_len, duration);
+                    state
+                        .audit
+                        .shell(command, cwd, ok, exit_code, stdout_len, duration);
                 }
                 Ok(json!({
                     "content": [{ "type": "text", "text": result.text }],
@@ -1488,6 +1704,23 @@ fn handle_rpc(state: &AppState, message: &Value) -> Option<Value> {
         Ok(result) => Some(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
         Err((code, message)) => Some(rpc_error(id, code, &message)),
     }
+}
+
+/// Single-line, bounded preview of tool arguments for the server log.
+fn tool_args_preview(arguments: &Value) -> String {
+    const MAX_PREVIEW_CHARS: usize = 1000;
+    if arguments.is_null() || arguments.as_object().is_some_and(|obj| obj.is_empty()) {
+        return String::new();
+    }
+    let raw = match serde_json::to_string(arguments) {
+        Ok(raw) => raw,
+        Err(_) => return String::new(),
+    };
+    let mut preview: String = raw.chars().take(MAX_PREVIEW_CHARS).collect();
+    if raw.chars().count() > MAX_PREVIEW_CHARS {
+        preview.push('…');
+    }
+    format!(" {preview}")
 }
 
 fn parse_shell_result(text: &str) -> (i32, usize) {
@@ -1611,6 +1844,7 @@ mod tests {
                 scope: SCOPE.into(),
                 expires_at: Some(config::now_ms() + 60_000),
                 created_at: config::now_ms(),
+                last_used_at: None,
             })
             .unwrap();
         token
@@ -1859,7 +2093,42 @@ mod tests {
 
         let clients = state.snapshot().oauth;
         assert_eq!(clients.client_count, 1);
-        assert!(clients.active_token_count >= 4);
+        // Refresh rotates the access token, so one client never holds more
+        // than one live access token plus its refresh token.
+        assert_eq!(clients.active_token_count, 2);
+        assert_eq!(clients.tokens.len(), 2);
+        assert_eq!(clients.clients[0].status, "active");
+        assert!(clients.clients[0].last_authorized_at.is_some());
+
+        // The access token issued by the initial exchange is now dead, while
+        // the most recently rotated one still opens the MCP endpoint.
+        let stale = json_call(
+            &state,
+            "/mcp",
+            json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
+            Some(&access),
+        )
+        .await;
+        assert_eq!(stale.status, StatusCode::UNAUTHORIZED);
+        let latest_access = json_token.json()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let fresh = json_call(
+            &state,
+            "/mcp",
+            json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+            Some(&latest_access),
+        )
+        .await;
+        assert_eq!(fresh.status, StatusCode::OK);
+        // A successful MCP call stamps last_used_at on the token and client.
+        let after_use = state.snapshot().oauth;
+        assert!(after_use
+            .tokens
+            .iter()
+            .any(|token| token.last_used_at.is_some()));
+        assert!(after_use.clients[0].last_used_at.is_some());
     }
 
     #[tokio::test]
@@ -2177,7 +2446,10 @@ mod tests {
         let page = send(&state, "GET", path, "", "", &[]).await;
         assert_eq!(page.status, StatusCode::OK);
         let csp = page.headers["content-security-policy"].to_str().unwrap();
-        assert!(!csp.contains("form-action"), "unexpected form-action: {csp}");
+        assert!(
+            !csp.contains("form-action"),
+            "unexpected form-action: {csp}"
+        );
         assert!(csp.contains("default-src 'none'"));
         assert!(csp.contains("frame-ancestors 'none'"));
     }
@@ -2198,7 +2470,10 @@ mod tests {
         .await;
         assert_eq!(reg.status, StatusCode::CREATED);
         let reg_json = reg.json();
-        assert_eq!(reg_json["token_endpoint_auth_method"], "client_secret_basic");
+        assert_eq!(
+            reg_json["token_endpoint_auth_method"],
+            "client_secret_basic"
+        );
         let client_id = reg_json["client_id"].as_str().unwrap().to_string();
         let client_secret = reg_json["client_secret"].as_str().unwrap().to_string();
 
@@ -2229,8 +2504,8 @@ mod tests {
             .1
             .into_owned();
 
-        let bad_basic = base64::engine::general_purpose::STANDARD
-            .encode(format!("{client_id}:wrong-secret"));
+        let bad_basic =
+            base64::engine::general_purpose::STANDARD.encode(format!("{client_id}:wrong-secret"));
         let token_body = format!(
             "grant_type=authorization_code&code={code}&redirect_uri={}&code_verifier={verifier}",
             url::form_urlencoded::byte_serialize(redirect_uri.as_bytes()).collect::<String>()
@@ -2303,5 +2578,415 @@ mod tests {
         assert_eq!(approval.status, StatusCode::FOUND);
         let saved = state.db.get_client(cimd_id).unwrap().unwrap();
         assert_eq!(saved.client_name, "chatgpt.com");
+    }
+    #[tokio::test]
+    async fn remote_oauth_login_and_mcp_end_to_end() {
+        use crate::config::{TunnelConfig, TunnelMode};
+        use axum::body::to_bytes;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open(dir.path()).unwrap();
+        state.replace_tunnel_config(TunnelConfig {
+            mode: TunnelMode::Named,
+            cloudflare_token: "fake-test-token".into(),
+            ..Default::default()
+        });
+        let mut cfg = state.config();
+        cfg.restrict_to_workspaces = false;
+        state.replace_config(cfg);
+        assert!(state.check_tunnel_login().is_err());
+        state.tunnel_begin_start(TunnelMode::Named);
+        state.tunnel_set_pid(42);
+        assert!(state.public_web().is_none());
+        state.apply_named_route(41, Some("https://stale.example".into())).unwrap();
+        assert!(state.public_web().is_none());
+        let route = crate::tunnel::extract_ingress_url(
+            r#"INF config={"ingress":[{"hostname":"airlock.example","service":"http://127.0.0.1:3334"}]}"#, 3334);
+        state.apply_named_route(42, route).unwrap();
+        assert!(!state.public_auth_ready());
+        let password = "test-only-password-123";
+        state.owner_auth.setup("owner", password).unwrap();
+        let send = |method: &str,
+                    path: &str,
+                    body: String,
+                    content_type: &str,
+                    cookie: &str,
+                    auth: &str,
+                    ip: &str| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "airlock.example")
+                .header("cf-connecting-ip", ip);
+            if !content_type.is_empty() {
+                builder = builder.header(header::CONTENT_TYPE, content_type);
+            }
+            if !cookie.is_empty() {
+                builder = builder.header(header::COOKIE, cookie);
+            }
+            if !auth.is_empty() {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {auth}"));
+            }
+            router(state.clone()).oneshot(builder.body(Body::from(body)).unwrap())
+        };
+        let form = |pairs: &[(&str, &str)]| {
+            let mut s = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in pairs {
+                s.append_pair(k, v);
+            }
+            s.finish()
+        };
+        let status = |label: &str, r: &Resp, code: u16| {
+            println!("{label}: {}", r.status());
+            assert_eq!(r.status().as_u16(), code);
+        };
+        let field = |html: &str, name: &str| {
+            regex::Regex::new(&format!(r#"name="{}" value="([^"]*)""#, name))
+                .unwrap()
+                .captures(html)
+                .unwrap()[1]
+                .to_string()
+        };
+        let session_cookie = |r: &Resp, name: &str| {
+            let line = r
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .map(|v| v.to_str().unwrap())
+                .find(|v| v.starts_with(name))
+                .unwrap();
+            assert!(
+                line.contains("Secure")
+                    && line.contains("HttpOnly")
+                    && line.contains("SameSite=Lax")
+            );
+            line.split(';').next().unwrap().to_string()
+        };
+        let body_text = |r: Resp| async move {
+            String::from_utf8(
+                to_bytes(r.into_body(), MAX_BODY_BYTES)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        let ip = "192.0.2.20";
+        for method in ["GET", "POST"] {
+            let r = send(method, "/mcp", String::new(), "", "", "", ip)
+                .await
+                .unwrap();
+            status(&format!("Anonymous {method} /mcp"), &r, 401);
+            assert!(r.headers()[header::WWW_AUTHENTICATE]
+                .to_str()
+                .unwrap()
+                .contains("https://airlock.example/.well-known/oauth-protected-resource/mcp"));
+        }
+        let r = send(
+            "GET",
+            "/.well-known/oauth-protected-resource/mcp",
+            String::new(),
+            "",
+            "",
+            "",
+            ip,
+        )
+        .await
+        .unwrap();
+        status("RFC 9728", &r, 200);
+        let r = send(
+            "GET",
+            "/.well-known/oauth-authorization-server",
+            String::new(),
+            "",
+            "",
+            "",
+            ip,
+        )
+        .await
+        .unwrap();
+        status("RFC 8414", &r, 200);
+        let r=send("POST","/oauth/register",json!({"client_name":"ChatGPT Test","redirect_uris":["https://client.example/callback"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"}).to_string(),"application/json","","",ip).await.unwrap();
+        status("DCR without scope", &r, 201);
+        let reg: Value = serde_json::from_str(&body_text(r).await).unwrap();
+        let id = reg["client_id"].as_str().unwrap();
+        let verifier = "v".repeat(43);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let query = form(&[
+            ("response_type", "code"),
+            ("client_id", id),
+            ("redirect_uri", "https://client.example/callback"),
+            ("code_challenge_method", "S256"),
+            ("code_challenge", &challenge),
+            ("scope", SCOPE),
+            ("resource", "https://airlock.example/mcp"),
+            ("state", "test-state"),
+        ]);
+        let authorize_uri = format!("/oauth/authorize?{query}");
+        let r = send("GET", &authorize_uri, String::new(), "", "", "", ip)
+            .await
+            .unwrap();
+        status("Unauthorized authorize", &r, 302);
+        let login_uri = r.headers()[header::LOCATION].to_str().unwrap().to_string();
+        assert!(login_uri.starts_with("/oauth/login?next="));
+        let r = send("GET", &login_uri, String::new(), "", "", "", ip)
+            .await
+            .unwrap();
+        status("Login page", &r, 200);
+        let login_cookie = session_cookie(&r, "__Host-airlock-login=");
+        let login_html = body_text(r).await;
+        let csrf = field(&login_html, "csrf");
+        let login_form = |name: &str, pass: &str| {
+            form(&[
+                ("username", name),
+                ("password", pass),
+                ("totp", ""),
+                ("next", &authorize_uri),
+                ("csrf", &csrf),
+            ])
+        };
+        for attempt in 1..=5 {
+            let r = send(
+                "POST",
+                "/oauth/login",
+                login_form("owner", "wrong"),
+                "application/x-www-form-urlencoded",
+                &login_cookie,
+                "",
+                ip,
+            )
+            .await
+            .unwrap();
+            status(&format!("Wrong password #{attempt}"), &r, 401);
+        }
+        let r = send(
+            "POST",
+            "/oauth/login",
+            login_form("owner", password),
+            "application/x-www-form-urlencoded",
+            &login_cookie,
+            "",
+            ip,
+        )
+        .await
+        .unwrap();
+        status("Sixth login blocked", &r, 429);
+        assert_eq!(r.headers()[header::RETRY_AFTER], "300");
+        // Time simulation: verify the recorded deadline then advance the test
+        // database's limiter state; never weaken production timing.
+        {
+            let conn = state.db.lock();
+            let count:i64=conn.query_row("SELECT count(*) FROM owner_login_attempts WHERE locked_until>CAST(strftime('%s','now') AS INTEGER)",[],|r|r.get(0)).unwrap();
+            assert_eq!(count, 2);
+            conn.execute(
+                "UPDATE owner_login_attempts SET locked_until=0,updated_at=0",
+                [],
+            )
+            .unwrap();
+        }
+        let r = send(
+            "POST",
+            "/oauth/login",
+            login_form("owner", password),
+            "application/x-www-form-urlencoded",
+            &login_cookie,
+            "",
+            ip,
+        )
+        .await
+        .unwrap();
+        status("Correct login", &r, 303);
+        let session = session_cookie(&r, "__Host-airlock-session=");
+        let r = send("GET", &authorize_uri, String::new(), "", &session, "", ip)
+            .await
+            .unwrap();
+        status("Consent page", &r, 200);
+        let consent = body_text(r).await;
+        assert!(!consent.contains(dir.path().to_str().unwrap()));
+        let tx = field(&consent, "transaction");
+        let csrf = field(&consent, "csrf");
+        let wrong = form(&[
+            ("transaction", &tx),
+            ("csrf", "wrong"),
+            ("decision", "approve"),
+        ]);
+        let r = send(
+            "POST",
+            "/oauth/decision",
+            wrong,
+            "application/x-www-form-urlencoded",
+            &session,
+            "",
+            ip,
+        )
+        .await
+        .unwrap();
+        status("Bad consent CSRF", &r, 400);
+        let decision = form(&[
+            ("transaction", &tx),
+            ("csrf", &csrf),
+            ("decision", "approve"),
+        ]);
+        let r = send(
+            "POST",
+            "/oauth/decision",
+            decision.clone(),
+            "application/x-www-form-urlencoded",
+            &session,
+            "",
+            ip,
+        )
+        .await
+        .unwrap();
+        status("Consent callback page", &r, 200);
+        let callback = body_text(r).await;
+        let href = regex::Regex::new(r#"id="return-client" href="([^"]+)""#)
+            .unwrap()
+            .captures(&callback)
+            .unwrap()[1]
+            .replace("&amp;", "&");
+        let url = url::Url::parse(&href).unwrap();
+        let code = url
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(
+            url.query_pairs().find(|(k, _)| k == "state").unwrap().1,
+            "test-state"
+        );
+        let r = send(
+            "POST",
+            "/oauth/decision",
+            decision,
+            "application/x-www-form-urlencoded",
+            &session,
+            "",
+            ip,
+        )
+        .await
+        .unwrap();
+        status("Replayed consent transaction", &r, 400);
+        let token_form = form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", id),
+            ("code", &code),
+            ("redirect_uri", "https://client.example/callback"),
+            ("code_verifier", &verifier),
+            ("resource", "https://airlock.example/mcp"),
+        ]);
+        let r = send(
+            "POST",
+            "/oauth/token",
+            token_form,
+            "application/x-www-form-urlencoded",
+            "",
+            "",
+            ip,
+        )
+        .await
+        .unwrap();
+        status("Token exchange", &r, 200);
+        let token: Value = serde_json::from_str(&body_text(r).await).unwrap();
+        let access = token["access_token"].as_str().unwrap();
+        let tool_request =
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string();
+        let r = send(
+            "POST",
+            "/mcp",
+            tool_request.clone(),
+            "application/json",
+            "",
+            access,
+            ip,
+        )
+        .await
+        .unwrap();
+        status("Authenticated MCP tools/list", &r, 200);
+        let answer: Value = serde_json::from_str(&body_text(r).await).unwrap();
+        assert_eq!(answer["result"]["tools"][0]["name"], "bash");
+        let r = send("GET", &authorize_uri, String::new(), "", &session, "", ip)
+            .await
+            .unwrap();
+        status("Remembered consent in same session", &r, 302);
+        let refresh = token["refresh_token"].as_str().unwrap();
+        let refresh_form = form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", id),
+            ("refresh_token", refresh),
+            ("resource", "https://airlock.example/mcp"),
+        ]);
+        let response = send(
+            "POST",
+            "/oauth/token",
+            refresh_form,
+            "application/x-www-form-urlencoded",
+            "",
+            "",
+            ip,
+        )
+        .await
+        .unwrap();
+        status("Refresh token rotation", &response, 200);
+        let renewed: Value = serde_json::from_str(&body_text(response).await).unwrap();
+        assert_ne!(renewed["refresh_token"], token["refresh_token"]);
+        let renewed_access = renewed["access_token"].as_str().unwrap();
+        let views = state.oauth_store.authorized_clients().unwrap();
+        assert_eq!(views.len(), 1);
+        assert!(views[0].last_used_at.is_some());
+        assert!(views[0].access_expires_at.is_some());
+        assert!(views[0].refresh_expires_at.is_some());
+        let web = state.public_web().unwrap();
+        let consents = web
+            .oauth
+            .server
+            .consents_for_subject(crate::embedded_oauth::OWNER_SUBJECT)
+            .await
+            .unwrap();
+        assert_eq!(consents.len(), 1);
+        web.oauth
+            .server
+            .withdraw_consent(&consents[0].consent_id)
+            .await
+            .unwrap();
+        let r = send(
+            "POST",
+            "/mcp",
+            tool_request,
+            "application/json",
+            "",
+            access,
+            ip,
+        )
+        .await
+        .unwrap();
+        status("Revoked access token", &r, 401);
+        let r = send(
+            "POST",
+            "/mcp",
+            String::new(),
+            "application/json",
+            "",
+            renewed_access,
+            ip,
+        )
+        .await
+        .unwrap();
+        status("Revoked rotated token", &r, 401);
+        let r = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:3334")
+                    .header("cf-connecting-ip", ip)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        status("Spoofed local Host through tunnel", &r, 421);
     }
 }

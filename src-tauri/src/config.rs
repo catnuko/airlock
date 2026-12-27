@@ -230,8 +230,8 @@ pub fn home_dir() -> PathBuf {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TunnelMode {
-    #[default]
     Quick,
+    #[default]
     Named,
     Ngrok,
 }
@@ -757,7 +757,7 @@ mod tests {
         );
 
         let (tunnel, warnings) = load_tunnel_config(dir.path());
-        assert_eq!(tunnel.mode, TunnelMode::Quick);
+        assert_eq!(tunnel.mode, TunnelMode::Named);
         assert!(
             warnings.is_empty(),
             "first run is not an error: {warnings:?}"

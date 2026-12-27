@@ -1,0 +1,407 @@
+//! OAuth 2.1 protocol engine, with authentication and consent owned by Airlock.
+//! The HTTP entry point is deliberately limited to the enabled protocol surface.
+use crate::oauth_storage::SqliteOAuthStore;
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Method, Request, Response, StatusCode},
+};
+use oauth_as::{
+    http::{ApprovalDecision, ApprovalRequest, ServiceBuilder},
+    rate_limit::FixedWindowRateLimiter,
+    registration::{
+        RegistrationAttempt, RegistrationConfig, RegistrationDecision, RegistrationPolicy,
+    },
+    resource_metadata::{ProtectedResourceConfig, ProtectedResourceMetadata},
+    scope::ScopeSet,
+    server::{AuthorizationServer, ServerConfig},
+    ClientId, Storage,
+};
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+
+#[path = "chatgpt_client.rs"]
+mod chatgpt_client;
+
+pub const SCOPE: &str = "mcp:tools";
+pub const OWNER_SUBJECT: &str = "airlock-owner";
+pub const MAX_OAUTH_BODY: usize = 64 * 1024;
+
+struct OpenRegistration;
+impl RegistrationPolicy for OpenRegistration {
+    fn authorize(&self, _: &RegistrationAttempt<'_>) -> RegistrationDecision {
+        RegistrationDecision::Allow
+    }
+}
+
+pub struct EmbeddedOAuth {
+    chatgpt: chatgpt_client::Cache,
+    pub issuer: String,
+    pub resource: String,
+    pub server: Arc<AuthorizationServer<SqliteOAuthStore>>,
+}
+impl EmbeddedOAuth {
+    pub fn new(issuer: &str, storage: SqliteOAuthStore) -> anyhow::Result<Self> {
+        let issuer = issuer.trim_end_matches('/');
+        let parsed = url::Url::parse(issuer)?;
+        anyhow::ensure!(
+            parsed.host_str().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.path() == "/"
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+                && (parsed.scheme() == "https"
+                    || (parsed.scheme() == "http" && parsed.host_str() == Some("127.0.0.1"))),
+            "invalid OAuth issuer origin"
+        );
+        let resource = format!("{issuer}/mcp");
+        let mut cfg = ServerConfig::new(issuer, format!("{issuer}/oauth/unused-device"));
+        cfg.authorization_endpoint = Some(format!("{issuer}/oauth/authorize"));
+        cfg.token_endpoint = Some(format!("{issuer}/oauth/token"));
+        cfg.revocation_endpoint = Some(format!("{issuer}/oauth/revoke"));
+        cfg.scopes_supported = Some(vec![SCOPE.into()]);
+        cfg.allowed_resources = Some(vec![resource.clone().into_boxed_str()].into_boxed_slice());
+        // Finite absolute lifetime bounds storage and revocation retention.
+        cfg.refresh_token_ttl = Some(Duration::from_secs(30 * 24 * 60 * 60));
+        let mut registration = RegistrationConfig::new();
+        registration.registration_endpoint = Some(format!("{issuer}/oauth/register"));
+        registration.allowed_scopes = ScopeSet::parse(SCOPE)?;
+        registration.management_enabled = false;
+        cfg.registration = Some(Box::new(registration));
+        let server = AuthorizationServer::new(cfg, storage)
+            .with_jws_verifier(Arc::new(oauth_as::RsaVerifier))
+            .with_registration_policy(Box::new(OpenRegistration))
+            .with_rate_limiter(Box::new(FixedWindowRateLimiter::new()));
+        Ok(Self {
+            chatgpt: Default::default(),
+            issuer: issuer.into(),
+            resource,
+            server: Arc::new(server),
+        })
+    }
+    pub fn metadata(&self) -> Response<Body> {
+        // The library supports other grant types internally; Airlock intentionally
+        // exposes only authorization code + refresh, with no device/client-only grant.
+        let mut data = serde_json::to_value(self.server.metadata()).expect("serializable metadata");
+        if let Some(obj) = data.as_object_mut() {
+            obj.remove("device_authorization_endpoint");
+            obj.remove("introspection_endpoint");
+            obj.insert(
+                "grant_types_supported".into(),
+                json!(["authorization_code", "refresh_token"]),
+            );
+            obj.insert("code_challenge_methods_supported".into(), json!(["S256"]));
+            if let Some(methods) = obj
+                .get_mut("token_endpoint_auth_methods_supported")
+                .and_then(Value::as_array_mut)
+            {
+                methods.retain(|m| m != "client_secret_jwt");
+            }
+            obj.insert("client_id_metadata_document_supported".into(), json!(true));
+            obj.insert(
+                "token_endpoint_auth_signing_alg_values_supported".into(),
+                json!(["RS256"]),
+            );
+        }
+        json_response(StatusCode::OK, data)
+    }
+    pub fn protected_resource(&self) -> Response<Body> {
+        let mut cfg = ProtectedResourceConfig::new(&self.resource, &self.issuer);
+        cfg.scopes_supported = Some(vec![SCOPE.to_string()]);
+        cfg.resource_name = Some("Airlock".into());
+        json_response(
+            StatusCode::OK,
+            serde_json::to_value(ProtectedResourceMetadata::from_config(&cfg))
+                .expect("serializable metadata"),
+        )
+    }
+    pub async fn authenticated(&self, token: &str) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        matches!(self.server.introspect(token).await, Ok(Some(record))
+            if record.subject.as_deref() == Some(OWNER_SUBJECT)
+               && record.scope.contains(SCOPE)
+               && record.resource.len() == 1 && record.resource[0] == self.resource)
+    }
+    pub async fn handle<F>(
+        &self,
+        request: Request<Body>,
+        subject: Option<String>,
+        approval: F,
+    ) -> Response<Body>
+    where
+        F: Fn(&ApprovalRequest<'_>) -> ApprovalDecision + Send + Sync + 'static,
+    {
+        let (mut parts, body) = request.into_parts();
+        let path = parts.uri.path();
+        match (&parts.method, path) {
+            (&Method::GET, "/.well-known/oauth-authorization-server") => return self.metadata(),
+            (
+                &Method::GET,
+                "/.well-known/oauth-protected-resource"
+                | "/.well-known/oauth-protected-resource/mcp",
+            ) => return self.protected_resource(),
+            (&Method::GET, "/oauth/authorize") => {
+                // Require explicit resource, exact registered redirect URI, and S256.
+                // The library still validates every OAuth parameter and PKCE challenge.
+                let q: Vec<(String, String)> =
+                    url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes())
+                        .into_owned()
+                        .collect();
+                let one = |name: &str| {
+                    let mut values = q.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str());
+                    let first = values.next()?;
+                    if values.next().is_some() {
+                        None
+                    } else {
+                        Some(first)
+                    }
+                };
+                if one("resource") != Some(self.resource.as_str()) {
+                    return problem(StatusCode::BAD_REQUEST, "invalid_target");
+                }
+                if one("code_challenge_method") != Some("S256") || one("code_challenge").is_none() {
+                    return problem(StatusCode::BAD_REQUEST, "invalid_request");
+                }
+                let (Some(id), Some(redirect)) = (one("client_id"), one("redirect_uri")) else {
+                    return problem(StatusCode::BAD_REQUEST, "invalid_request");
+                };
+                if id.starts_with("https://") {
+                    if subject.as_deref() != Some(OWNER_SUBJECT)
+                        || self
+                            .chatgpt
+                            .ensure_client(self.server.store(), id, Some(redirect))
+                            .await
+                            .is_err()
+                    {
+                        return problem(StatusCode::BAD_REQUEST, "invalid_client");
+                    }
+                }
+                let registered = self.server.store().get_client(&ClientId::new(id)).await;
+                if !matches!(registered, Ok(Some(client)) if client.redirect_uris.iter().any(|uri| uri == redirect))
+                {
+                    return problem(StatusCode::BAD_REQUEST, "invalid_request");
+                }
+            }
+            (&Method::POST, "/oauth/register" | "/oauth/token" | "/oauth/revoke") => {}
+            _ => return problem(StatusCode::NOT_FOUND, "not_found"),
+        }
+        let bytes = match to_bytes(body, MAX_OAUTH_BODY).await {
+            Ok(b) => b,
+            Err(_) => return problem(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request"),
+        };
+        let mut public_cimd = None;
+        let body = if path == "/oauth/register" {
+            let mut value: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(_) => return problem(StatusCode::BAD_REQUEST, "invalid_client_metadata"),
+            };
+            let Some(obj) = value.as_object_mut() else {
+                return problem(StatusCode::BAD_REQUEST, "invalid_client_metadata");
+            };
+            // Real ChatGPT DCR omits scope; only fill the fixed minimal scope.
+            if obj.get("scope").is_none()
+                || obj
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().is_empty())
+            {
+                obj.insert("scope".into(), json!(SCOPE));
+            }
+            parts.headers.remove(header::CONTENT_LENGTH);
+            Body::from(serde_json::to_vec(&value).expect("serializable JSON"))
+        } else if path == "/oauth/token" {
+            let q: Vec<_> = url::form_urlencoded::parse(&bytes).collect();
+            let grants: Vec<_> = q.iter().filter(|(k, _)| k == "grant_type").collect();
+            if grants.len() != 1
+                || !matches!(grants[0].1.as_ref(), "authorization_code" | "refresh_token")
+            {
+                return problem(StatusCode::BAD_REQUEST, "unsupported_grant_type");
+            }
+            let client = q
+                .iter()
+                .find(|(k, _)| k == "client_id")
+                .map(|(_, v)| v.to_string())
+                .or_else(|| {
+                    q.iter()
+                        .find(|(k, _)| k == "client_assertion")
+                        .and_then(|(_, v)| oauth_as::client_assertion::unverified_subject(v))
+                });
+            if let Some(id) = client.filter(|id| id.starts_with("https://")) {
+                if !matches!(
+                    self.server.store().get_client(&ClientId::new(&id)).await,
+                    Ok(Some(_))
+                ) {
+                    return problem(StatusCode::UNAUTHORIZED, "invalid_client");
+                }
+                let Ok(allow_public) = self
+                    .chatgpt
+                    .ensure_client(self.server.store(), &id, None)
+                    .await
+                else {
+                    return problem(StatusCode::UNAUTHORIZED, "invalid_client");
+                };
+                // Select before verification. Never retry a failed assertion as public.
+                if allow_public
+                    && !parts.headers.contains_key(header::AUTHORIZATION)
+                    && q.iter().filter(|(k, _)| k == "client_id").count() == 1
+                    && !q.iter().any(|(k, _)| {
+                        matches!(
+                            k.as_ref(),
+                            "client_assertion" | "client_assertion_type" | "client_secret"
+                        )
+                    })
+                {
+                    public_cimd = Some(id);
+                }
+            }
+            Body::from(bytes)
+        } else {
+            Body::from(bytes)
+        };
+        let service = match ServiceBuilder::new(self.server.clone())
+            .with_subject_resolver(move |_| subject.clone())
+            .with_approval_resolver(approval)
+            .build()
+        {
+            Ok(s) => s,
+            Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+        };
+        let request = service.handle(Request::from_parts(parts, body));
+        let response = match public_cimd {
+            Some(id) => crate::oauth_storage::with_public_cimd(id, request).await,
+            None => request.await,
+        };
+        response.map(|b| Body::from(b.into_bytes()))
+    }
+}
+pub fn json_response(status: StatusCode, value: Value) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(value.to_string()))
+        .expect("valid response")
+}
+pub fn problem(status: StatusCode, error: &str) -> Response<Body> {
+    json_response(status, json!({"error":error}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::OAuthDb;
+    use axum::http::header::LOCATION;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use sha2::{Digest, Sha256};
+    async fn json_body(resp: Response<Body>) -> Value {
+        serde_json::from_slice(&to_bytes(resp.into_body(), MAX_OAUTH_BODY).await.unwrap()).unwrap()
+    }
+    fn req(method: &str, uri: &str, content_type: &str, body: String) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn protocol_round_trip_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth.sqlite");
+        let create = || {
+            EmbeddedOAuth::new(
+                "https://airlock.example",
+                SqliteOAuthStore::new(OAuthDb::open(&path).unwrap()).unwrap(),
+            )
+            .unwrap()
+        };
+        let oauth = create();
+        let registration = oauth.handle(req("POST","/oauth/register","application/json",json!({
+            "redirect_uris":["https://client.example/callback"],
+            "token_endpoint_auth_method":"none", "grant_types":["authorization_code","refresh_token"],
+            "response_types":["code"],"client_name":"Probe"
+        }).to_string()),None,|_| ApprovalDecision::Deny).await;
+        assert_eq!(registration.status(), 201);
+        let client = json_body(registration).await;
+        let id = client["client_id"].as_str().unwrap();
+        let verifier = "x".repeat(43);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let uri = format!("/oauth/authorize?response_type=code&client_id={id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcallback&code_challenge_method=S256&code_challenge={challenge}&scope=mcp%3Atools&resource=https%3A%2F%2Fairlock.example%2Fmcp&state=test");
+        let resp = oauth
+            .handle(
+                req("GET", &uri, "text/plain", String::new()),
+                Some(OWNER_SUBJECT.into()),
+                |_| ApprovalDecision::ApproveAndRemember,
+            )
+            .await;
+        assert!(resp.status().is_redirection(), "{}", resp.status());
+        let callback = url::Url::parse(resp.headers()[LOCATION].to_str().unwrap()).unwrap();
+        let code = callback
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("client_id", id)
+            .append_pair("code", &code)
+            .append_pair("redirect_uri", "https://client.example/callback")
+            .append_pair("code_verifier", &verifier)
+            .append_pair("resource", &oauth.resource)
+            .finish();
+        let token_resp = oauth
+            .handle(
+                req(
+                    "POST",
+                    "/oauth/token",
+                    "application/x-www-form-urlencoded",
+                    form.clone(),
+                ),
+                None,
+                |_| ApprovalDecision::Deny,
+            )
+            .await;
+        assert_eq!(token_resp.status(), 200);
+        let token_json = json_body(token_resp).await;
+        let access = token_json["access_token"].as_str().unwrap();
+        assert!(oauth.authenticated(access).await);
+        drop(oauth);
+        let oauth = create();
+        assert!(
+            oauth.authenticated(access).await,
+            "must survive database reopen"
+        );
+        let reuse = oauth
+            .handle(
+                req(
+                    "POST",
+                    "/oauth/token",
+                    "application/x-www-form-urlencoded",
+                    form,
+                ),
+                None,
+                |_| ApprovalDecision::Deny,
+            )
+            .await;
+        assert_eq!(reuse.status(), 400);
+        assert!(
+            !oauth.authenticated(access).await,
+            "replayed code revokes issued access"
+        );
+        let consents = oauth
+            .server
+            .consents_for_subject(OWNER_SUBJECT)
+            .await
+            .unwrap();
+        assert_eq!(consents.len(), 1);
+        oauth
+            .server
+            .withdraw_consent(&consents[0].consent_id)
+            .await
+            .unwrap();
+        assert!(!oauth.authenticated(access).await);
+    }
+}
