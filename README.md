@@ -1,7 +1,7 @@
 # Airlock — 本机 MCP 桥
 
-> 把本机变成一个安全、可授权的 MCP 服务：内置 Streamable HTTP + OAuth 2.1/PKCE，
-> 一个 Rust 单二进制，不需要 Node.js 运行时。
+> 让你信任的 AI 客户端连接自己的电脑。内置 MCP Streamable HTTP、OAuth 2.1、账号密码登录和可选两步验证。
+> Tauri + Rust，无需 Node.js 运行时，无需外部身份提供商。
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 
@@ -12,13 +12,13 @@
 ## 简介 · What is Airlock
 
 **Airlock** 是一个极简的跨平台桌面应用（Tauri v2 + Rust）。它在 `127.0.0.1:3334` 上启动内置的
-MCP Streamable HTTP 服务，把选定的本机工作区（文件夹）以 **单个 bash Shell 工具**的形式
-暴露给你信任的 AI 客户端 —— Claude、ChatGPT、Cursor 等。
+MCP Streamable HTTP 服务，通过 **单个 bash Shell 工具**连接你的本机工作区与可信 AI 客户端 —— ChatGPT、Gemini、Claude、Cursor 等。
 
 - **零运行时依赖**：没有 Node.js，没有后台守护进程，只有一个二进制
-- **默认安全**：首次启动即开启工作区白名单，路径穿越与符号链接逃逸一律拒绝
-- **OAuth 2.1 + PKCE**：每个客户端都要在浏览器里看到原生风格的授权页，逐次批准
-- **一键公网接入**：内置 Cloudflare Quick / Named Tunnel 与 ngrok 隧道管理，含 cloudflared 一键下载安装
+- **工作区管理**：默认开启工作区白名单，限制 MCP 的工作目录选择；不等同于文件系统沙箱
+- **独立身份认证**：本机创建账号密码，支持可选 TOTP 两步验证、远程浏览器登录及授权
+- **OAuth 2.1 + PKCE**：远程强制 S256，支持客户端动态注册、ChatGPT 客户端元数据及授权吊销
+- **一键公网接入**：Cloudflare Named Tunnel 只需 Token，自动识别固定 HTTPS 域名，无需 Cloudflare Access 或外部 IdP
 - **系统托盘常驻**：关闭窗口只是隐藏，服务与隧道继续后台运行
 
 **Airlock** is a minimal cross-platform desktop app (Tauri v2 + Rust) that runs a built-in
@@ -29,16 +29,40 @@ through a **single bash shell tool** to the AI clients you trust — no Node.js 
 
 ## 界面 · Screenshots
 
-| 工作区与白名单 | 隧道与接入 |
+以下为 v0.3.0 界面，使用真实前端和认证页面渲染的演示数据截图；不包含生产账号、Token、TOTP 密钥或私有域名。
+
+### 桌面端 · Desktop
+
+[![Airlock 主界面 — 工作区与服务状态](docs/screenshots/workspaces.png)](docs/screenshots/workspaces.png)
+
+| 隧道与远程账号 · Tunnel & account | 日志与授权 · Authorized clients |
 | :---: | :---: |
-| [![工作区](docs/screenshots/workspaces.png)](docs/screenshots/workspaces.png) | [![隧道与接入](docs/screenshots/tunnel.png)](docs/screenshots/tunnel.png) |
+| [![固定域名隧道与远程登录设置](docs/screenshots/tunnel.png)](docs/screenshots/tunnel.png) | [![已授权客户端与吊销管理](docs/screenshots/authorized-clients.png)](docs/screenshots/authorized-clients.png) |
 
 <details>
-<summary>深色主题</summary>
+<summary>深色主题 · Dark mode</summary>
 
-![深色主题](docs/screenshots/workspaces-dark.png)
+[![深色主题](docs/screenshots/workspaces-dark.png)](docs/screenshots/workspaces-dark.png)
 
 </details>
+
+### 账号安全 · Account security
+
+在桌面应用中创建远程登录账号。可按需绑定验证器 App，以 6 位 TOTP 验证码启用两步验证。
+
+| 设置账号密码 · Create account | 确认两步验证 · Two-factor authentication |
+| :---: | :---: |
+| [![设置远程账号密码](docs/screenshots/account-setup.png)](docs/screenshots/account-setup.png) | [![两步验证绑定（演示密钥）](docs/screenshots/two-factor.png)](docs/screenshots/two-factor.png) |
+
+### 远程连接 · Remote OAuth flow
+
+从 ChatGPT、Gemini 等 MCP 客户端发起连接，任意设备上的浏览器即可登录 Airlock 并批准授权，不需要在电脑旁操作。
+
+| 1. 登录 Airlock · Sign in | 2. 确认授权 · Authorize |
+| :---: | :---: |
+| [![远程账号密码与两步验证码登录界面](docs/screenshots/remote-login.png)](docs/screenshots/remote-login.png) | [![远程 OAuth 授权确认页面](docs/screenshots/remote-consent.png)](docs/screenshots/remote-consent.png) |
+
+确认客户端身份、回调来源与权限后点击「允许连接」，浏览器自动返回客户端。可以在桌面端随时查看、吊销或移除授权。
 
 ---
 
@@ -47,14 +71,16 @@ through a **single bash shell tool** to the AI clients you trust — no Node.js 
 | | |
 | :--- | :--- |
 | 🐚 **单个跨平台 MCP 工具** | `bash` —— 执行 Shell 命令，`workspace` / `cwd` 受工作区白名单约束 |
-| 🔐 **OAuth 2.1 + PKCE** | 动态客户端注册（RFC 7591）、RFC 8414 / RFC 9728 自动发现、`S256` 与 `plain`、refresh 轮换（旧 access 即时失效）、按客户端聚合的授权卡片（可用 / 仅 refresh / 已失效 / 未完成）、未完成注册折叠 + 一键清理 |
-| 🛡 **路径白名单** | 词法规范化 + `canonicalize` 消解符号链接后再比对，Windows 忽略大小写；`../` 与越界绝对路径直接 `Access denied` |
+| 🔐 **OAuth 2.1 + PKCE** | 内置 OAuth 服务，RFC 8414 / RFC 9728 自动发现、动态客户端注册、ChatGPT 客户端元数据、远程强制 S256、精确回调匹配、刷新令牌轮换及即时吊销 |
+| 👤 **远程登录与两步验证** | 桌面端首次设密、Argon2 密码哈希、8 小时浏览器会话、可选 TOTP、失败限流；无需外部身份服务 |
+| 🔗 **授权管理** | 统一列表展示远程客户端状态、授权与最近使用时间、令牌有效期，支持吊销和移除；旧本机 OAuth 记录折叠在高级区域 |
+| 🛡 **工作区白名单** | 对工作目录进行路径规范化与符号链接解析；这是工作目录约束，不是 shell 的文件系统沙箱 |
 | 🐚 **跨平台 Shell** | Windows 自动探测 Git Bash → PowerShell，`CREATE_NO_WINDOW` + 进程树超时清理；macOS/Linux 使用 `$SHELL` 与独立进程组 |
 | 🌐 **隧道** | Cloudflare Named（只填 Token，自动识别固定域名）；日志自动把 Token 脱敏为 `***` |
 | 🖥 **系统托盘** | 显示窗口、复制 MCP URL、启动/停止全部、检查更新、退出；关闭窗口仅隐藏 |
 | 🚀 **启动设置** | 开机启动（登录后自动启动程序并运行服务与隧道）；默认启动隧道（打开应用即按当前默认隧道模式启动，默认开启） |
 | 🎨 **原生授权页** | 与主程序一致的 Linear 风格深浅自适应授权界面，所有动态内容 HTML 转义 |
-| 🔄 **应用内更新** | 自动检测 GitHub Releases 新版本，支持安装版与免安装版进度条一键升级 |
+| 🔄 **应用内更新** | 自动检查 GitHub Releases；macOS 安装版支持签名验证后确认安装与重启，其他形态沿用相应更新方式 |
 
 ---
 
@@ -62,8 +88,8 @@ through a **single bash shell tool** to the AI clients you trust — no Node.js 
 
 ### 从 Release 安装
 
-> 最新版本 **v0.2.1**：Windows x64 / macOS Apple Silicon（aarch64）。
-> 也可以直接用下面的源码构建。
+> 本 README 展示 **v0.3.0 源码版本**。可用安装包及最新正式版本以 [Releases](https://github.com/catnuko/airlock/releases) 为准。
+> 当前发布构建支持 Windows x64 / macOS Apple Silicon（aarch64）；也可直接使用下方源码构建。
 
 发版后从 [Releases](https://github.com/catnuko/airlock/releases) 下载。两种形态都提供：
 
@@ -102,7 +128,7 @@ npm run build        # 产出安装包（tauri build）
 
 ## 30 秒接入 · Connect in 30 seconds
 
-1. 打开 Airlock，在 **工作区** 中添加要开放的文件夹，可按需设置工作区白名单。公网接入需设置远程账号、开启 OAuth，在「隧道与接入」选择 Fixed 并保存 Tunnel Token。启动后自动识别指向本机 MCP 端口的唯一固定域名。
+1. 打开 Airlock，在 **工作区** 中添加需要使用的文件夹。若需公网连接，在「隧道与接入」中开启 OAuth、设置远程账号密码（两步验证可选），保存 Cloudflare Named Tunnel Token。Cloudflare 中配置一条指向本机 MCP 端口的固定 HTTPS 公网路由，启动后自动识别域名。
 2. 点击 **一键启动**，复制顶部的 MCP 地址：
    - 仅本地：`http://127.0.0.1:3334/mcp`
    - 公网隧道：`https://<your-tunnel-domain>/mcp`
@@ -120,8 +146,11 @@ Claude Desktop / claude.ai 的自定义连接器（Connectors）中粘贴远端 
 
 **ChatGPT（Developer mode / Connectors）**
 
-在 Connectors 中添加自定义 MCP 服务器，填写 `https://.../mcp`，按提示在 Airlock 授权页点击
-「允许连接」。
+在 Connectors 中添加自定义 MCP 服务器，填写 `https://.../mcp`。按提示在 Airlock 远程登录页输入账号密码（启用两步验证时填写验证码），然后在授权确认页点击「允许连接」。
+
+**Gemini**
+
+添加自定义 MCP 连接器，填写相同的 HTTPS MCP 地址，按浏览器提示完成登录及授权。
 
 **Cursor**
 
@@ -136,8 +165,8 @@ Claude Desktop / claude.ai 的自定义连接器（Connectors）中粘贴远端 
 }
 ```
 
-客户端会打开系统浏览器进入 Airlock 授权页；确认应用名与开放工作区后批准即可。
-已授权的客户端可在 **日志与授权** 页随时吊销。
+远程客户端会打开系统浏览器进入 Airlock 登录和授权页；确认客户端名称、回调来源与请求权限后批准即可。
+已授权的客户端可在 **日志与授权** 页查看状态、吊销或移除。
 
 ---
 
@@ -154,13 +183,17 @@ airlock/
 │  │  ├─ state.rs              运行状态、快照（IPC 契约）
 │  │  ├─ tools.rs              路径白名单 + bash 工具
 │  │  ├─ mcp_server.rs         MCP Streamable HTTP + OAuth 2.1 端点
-│  │  ├─ tunnel.rs             Cloudflare / ngrok 隧道与日志脱敏
+│  │  ├─ embedded_oauth.rs     内置 OAuth 2.1 协议与客户端适配
+│  │  ├─ owner_auth.rs         账号、会话、TOTP 与登录限流
+│  │  ├─ owner_web.rs          远程登录和授权页面
+│  │  ├─ oauth_storage.rs      SQLite OAuth 持久化
+│  │  ├─ tunnel.rs             Cloudflare Named Tunnel 与日志脱敏
 │  │  └─ updater.rs            GitHub Releases 检查更新与自动升级
-│  ├─ tests/qa_boundary.rs     75 项边界验收（复刻生产模块，不动业务代码）
+│  ├─ tests/qa_boundary.rs     边界验收（复用生产模块）
 │  ├─ icons/                   图标（ico / icns / png）
 │  └─ tauri.conf.json          窗口、打包与标识符
 ├─ ui/                         前端静态页（index.html / app.js / styles.css）
-├─ .github/workflows/release.yml   三端构建矩阵
+├─ .github/workflows/release.yml   发布构建矩阵
 └─ package.json                只含 @tauri-apps/cli
 ```
 
@@ -170,7 +203,7 @@ airlock/
 
 ```bash
 cd src-tauri
-cargo test                 # 135 项：60 项 lib 单元测试 + 75 项边界验收
+cargo test --locked         # 单元测试及边界验收
 cargo clippy --all-targets
 cargo fmt --check
 ```
@@ -181,24 +214,22 @@ MCP 协议与 `bash` 工具、批量请求、未知方法错误码；隧道日�
 
 ---
 
-## 发布 · 三端打包
+## 发布 · Release builds
 
-`release.yml` 在**推送 `v*` 标签**或**手动 `workflow_dispatch`** 时触发，四个构建任务：
+`release.yml` 在**推送 `v*` 标签**或**手动 `workflow_dispatch`** 时触发，当前构建任务：
 
 | Job | Runner | 目标 |
 | :--- | :--- | :--- |
 | Windows x64 | `windows-latest` | `.msi` + `.exe`（NSIS） |
 | macOS Apple Silicon | `macos-latest` | `aarch64-apple-darwin` |
-| macOS Intel | `macos-latest` | `x86_64-apple-darwin` |
-| Linux x64 | `ubuntu-22.04` | `.AppImage` + `.deb` |
 
-> **状态**：推送 `v*` 标签或手动 `workflow_dispatch` 自动构建并**正式发布**四平台产物（非草稿），用户端启动时自动检测并提示升级。
+> 推送 `v*` 标签或手动 `workflow_dispatch` 才会正式发布。macOS 应用内更新发布前需配置签名密钥，参见 [macOS updater](docs/macos-updater.md)。
 
 发版流程：
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 ---
@@ -207,9 +238,9 @@ git push origin v0.2.0
 
 可用环境变量 `DESKPORT_DATA_DIR` 覆盖：
 
-- Windows：`%APPDATA%\io.github.yyh001.deskport`
-- macOS：`~/Library/Application Support/io.github.yyh001.deskport`
-- Linux：`~/.local/share/io.github.yyh001.deskport`
+- Windows：`%APPDATA%\io.github.catnuko.airlock`
+- macOS：`~/Library/Application Support/io.github.catnuko.airlock`
+- Linux：`~/.local/share/io.github.catnuko.airlock`
 
 其中包含 `config.json`（工作区与运行参数）、`tunnel.json`（隧道 Token，Unix 权限 `0600`）、
 `oauth.db`（SQLite，WAL）与 `bin/`（一键下载的 `cloudflared`）。
@@ -219,9 +250,10 @@ git push origin v0.2.0
 ## 安全说明 · Security
 
 - 服务默认只监听 `127.0.0.1`，公网访问必须由你主动开启隧道
-- 工作区白名单默认开启，可在桌面端按需关闭；请只添加确实需要开放的目录
+- 公网仅通过固定 HTTPS Named Tunnel 接入，需要配置远程账号并启用 OAuth；远程请求使用独立认证，不接受旧本机授权令牌
+- 工作区白名单默认开启，可在桌面端按需关闭；其限制工作目录的选择，不是文件系统沙箱
 - `bash` 工具可以执行任意本机命令 —— **只授权给你完全信任的客户端**
-- 仓库与二进制中不包含任何预置 OAuth 客户端、密钥或个人信息
+- 不内置真实账号、密码、OAuth 私密凭据或签名私钥；演示截图使用虚构数据
 - 隧道日志中的 Token 会被替换为 `***`，`tunnel.json` 在 Unix 上以 `0600` 落盘
 
 发现安全问题请通过 GitHub Security Advisories 私下报告。
