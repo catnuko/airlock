@@ -111,7 +111,7 @@ impl Cache {
             Ok((parse(&url, doc, fetch(&agent, KEYS)?)?, public))
         })
         .await??;
-        store.put_client(client).await?;
+        store.put_verified_cimd(client, public)?;
         seen.insert(id.to_owned(), (Instant::now(), public));
         Ok(public)
     }
@@ -275,7 +275,11 @@ async fn signed_chatgpt_roundtrip() {
     key["alg"] = json!("RS256");
     let doc = json!({"client_id":id,"redirect_uris":[redirect],"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_signing_alg":"RS256","jwks_uri":KEYS,"grant_types":["authorization_code","refresh_token"],"response_types":["code"]});
     let client = parse(id, doc, json!({"keys":[key]})).unwrap();
-    oauth.server.store().put_client(client).await.unwrap();
+    oauth
+        .server
+        .store()
+        .put_verified_cimd(client, true)
+        .unwrap();
     oauth
         .chatgpt
         .0
@@ -446,4 +450,68 @@ async fn signed_chatgpt_roundtrip() {
         serde_json::from_slice(&to_bytes(replay.into_body(), MAX_OAUTH_BODY).await.unwrap())
             .unwrap();
     assert_eq!(error["error"], "invalid_client");
+    // Restart with an empty in-memory cache. The deliberately fictitious
+    // CIMD ID cannot be resolved, yet a verified public refresh can succeed.
+    let oauth = EmbeddedOAuth::new(
+        "https://airlock.example",
+        SqliteOAuthStore::new(crate::db::OAuthDb::open(&dir.path().join("test.db")).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(oauth.chatgpt.0.lock().await.is_empty());
+    assert!(oauth.server.store().cimd_public_refresh(id).unwrap());
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("grant_type", "refresh_token"),
+            ("client_id", id),
+            ("refresh_token", data["refresh_token"].as_str().unwrap()),
+            ("resource", oauth.resource.as_str()),
+        ])
+        .finish();
+    let response = oauth
+        .handle(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap(),
+            None,
+            |_| ApprovalDecision::Deny,
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+    assert!(
+        oauth.chatgpt.0.lock().await.is_empty(),
+        "refresh must not fetch CIMD metadata"
+    );
+    let renewed: Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), MAX_OAUTH_BODY)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(renewed["expires_in"], 30 * 24 * 60 * 60);
+    let consents = oauth
+        .server
+        .consents_for_subject(OWNER_SUBJECT)
+        .await
+        .unwrap();
+    oauth
+        .server
+        .withdraw_consent(&consents[0].consent_id)
+        .await
+        .unwrap();
+    assert!(
+        !oauth
+            .authenticated(renewed["access_token"].as_str().unwrap())
+            .await
+    );
+    assert!(oauth
+        .server
+        .store()
+        .get_refresh_token(renewed["refresh_token"].as_str().unwrap())
+        .await
+        .unwrap()
+        .is_none());
 }

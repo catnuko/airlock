@@ -7,7 +7,7 @@ use oauth_as::{
     consent::ConsentRecord,
     device::{normalize_user_code, DeviceGrant, DeviceGrantState},
     store::{RevocationWindow, Storage, StorageError, WriteOutcome},
-    token::{IssuedToken, RefreshTokenRecord},
+    token::{IssuedToken, RefreshTokenRecord, RefreshTokenState},
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
@@ -27,6 +27,9 @@ CREATE INDEX IF NOT EXISTS oauth_as_records_family ON oauth_as_records(family_id
 CREATE INDEX IF NOT EXISTS oauth_as_records_expiry ON oauth_as_records(expires_ns);
 CREATE UNIQUE INDEX IF NOT EXISTS oauth_as_device_user_code
     ON oauth_as_records(user_code) WHERE user_code IS NOT NULL;
+CREATE TABLE IF NOT EXISTS oauth_as_cimd_public (
+    client_id TEXT PRIMARY KEY, allowed INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS oauth_as_usage (
     client_id TEXT PRIMARY KEY, last_used_ms INTEGER NOT NULL
 );
@@ -96,6 +99,82 @@ impl SqliteOAuthStore {
         Ok(result)
     }
 
+    // Persist only a capability explicitly verified from the restricted CIMD document.
+    // Updating the client and its public refresh capability is one transaction.
+    pub(crate) fn put_verified_cimd(&self, client: Client, public: bool) -> Result<()> {
+        self.write(|c| {
+            put_client(c, &client)?;
+            c.execute(
+                "INSERT INTO oauth_as_cimd_public(client_id,allowed) VALUES(?1,?2)
+                ON CONFLICT(client_id) DO UPDATE SET allowed=excluded.allowed",
+                params![client.client_id.as_str(), public],
+            )
+            .map_err(db_error)?;
+            Ok(())
+        })
+    }
+    pub(crate) fn cimd_public_refresh(&self, id: &str) -> Result<bool> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM oauth_as_cimd_public p
+             JOIN oauth_as_records r ON r.kind='client' AND r.id=p.client_id
+             WHERE p.client_id=?1 AND p.allowed=1)",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)
+        })
+    }
+    // Extend only still-live owner grants for this exact resource. Never revive
+    // a spent, expired, revoked or unconsented grant, or modify an access token.
+    pub(crate) fn promote_active_refresh(&self, subject: &str, resource: &str) -> Result<usize> {
+        self.write(|c| {
+            let now = SystemTime::now();
+            let rows = {
+                let mut stmt = c
+                    .prepare(
+                        "SELECT payload FROM oauth_as_records
+                    WHERE kind='refresh' AND subject=?1 AND expires_ns>?2
+                    AND json_extract(payload,'$.state')='Active'",
+                    )
+                    .map_err(db_error)?;
+                let rows = stmt
+                    .query_map(params![subject, nanos(now)?], |r| r.get::<_, String>(0))
+                    .map_err(db_error)?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(db_error)?
+            };
+            let mut count = 0;
+            for raw in rows {
+                let mut v: RefreshTokenRecord = serde_json::from_str(&raw).map_err(json_error)?;
+                if v.state != RefreshTokenState::Active
+                    || v.subject.as_deref() != Some(subject)
+                    || !v.expires_at.is_some_and(|t| t > now)
+                    || v.resource.len() != 1
+                    || v.resource[0] != resource
+                    || !v.scope.contains(crate::embedded_oauth::SCOPE)
+                    || get::<Client>(c, "client", v.client_id.as_str())?.is_none()
+                    || !find_consent(c, &v.client_id, subject)?.is_some_and(|consent| {
+                        consent.resource.iter().any(|r| r == resource)
+                            && consent.scope.contains(crate::embedded_oauth::SCOPE)
+                    })
+                    || revoked(
+                        c,
+                        &v.client_id,
+                        Some(&v.family_id),
+                        Some(subject),
+                        v.grant_established_at,
+                    )?
+                {
+                    continue;
+                }
+                v.expires_at = None;
+                put_refresh(c, &v)?;
+                count += 1;
+            }
+            Ok(count)
+        })
+    }
     // Called only after a successful bearer check on the public MCP route.
     pub fn note_usage(&self, token: &str) -> Result<()> {
         let now = nanos(SystemTime::now())?;
@@ -110,18 +189,19 @@ impl SqliteOAuthStore {
         self.read(|c| {
             let mut stmt=c.prepare("SELECT a.payload,b.payload,u.last_used_ms,
                 MAX(CASE WHEN t.kind='token' THEN t.expires_ns END)/1000000,
-                MAX(CASE WHEN t.kind='refresh' THEN t.expires_ns END)/1000000
+                MAX(CASE WHEN t.kind='refresh' AND json_extract(t.payload,'$.state')='Active' THEN t.expires_ns END)/1000000,
+                MAX(CASE WHEN t.kind='refresh' AND json_extract(t.payload,'$.state')='Active' AND t.expires_ns IS NULL THEN 1 ELSE 0 END)
                 FROM oauth_as_records a JOIN oauth_as_records b ON b.kind='client' AND b.id=a.client_id
                 LEFT JOIN oauth_as_usage u ON u.client_id=a.client_id
                 LEFT JOIN oauth_as_records t ON t.client_id=a.client_id AND t.subject=a.subject AND t.kind IN ('token','refresh')
                 WHERE a.kind='consent' AND a.subject=?1 GROUP BY a.id ORDER BY u.last_used_ms DESC, a.rowid DESC").map_err(db_error)?;
-            let rows=stmt.query_map([crate::embedded_oauth::OWNER_SUBJECT],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<u64>>(2)?,r.get(3)?,r.get(4)?))).map_err(db_error)?;
+            let rows=stmt.query_map([crate::embedded_oauth::OWNER_SUBJECT],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<u64>>(2)?,r.get(3)?,r.get(4)?,r.get::<_,bool>(5)?))).map_err(db_error)?;
             rows.map(|row|{
-                let (consent,client,used,access_expires_at,refresh_expires_at)=row.map_err(db_error)?;
+                let (consent,client,used,access_expires_at,refresh_expires_at,refresh_permanent)=row.map_err(db_error)?;
                 let consent:ConsentRecord=serde_json::from_str(&consent).map_err(json_error)?;
                 let client:Client=serde_json::from_str(&client).map_err(json_error)?;
                 let granted_at=consent.granted_at.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                Ok(AuthorizedClientView{client_id:client.client_id.as_str().to_owned(),name:client.name.unwrap_or_else(||"MCP Client".into()),consent_id:consent.consent_id.to_string(),granted_at,last_used_at:used.filter(|t| *t>=granted_at),access_expires_at,refresh_expires_at})
+                Ok(AuthorizedClientView{client_id:client.client_id.as_str().to_owned(),name:client.name.unwrap_or_else(||"MCP Client".into()),consent_id:consent.consent_id.to_string(),granted_at,last_used_at:used.filter(|t| *t>=granted_at),access_expires_at,refresh_expires_at,refresh_permanent})
             }).collect()
         })
     }
@@ -137,6 +217,7 @@ pub struct AuthorizedClientView {
     pub last_used_at: Option<u64>,
     pub access_expires_at: Option<u64>,
     pub refresh_expires_at: Option<u64>,
+    pub refresh_permanent: bool,
 }
 
 struct Key<'a> {
@@ -324,6 +405,11 @@ impl Storage for SqliteOAuthStore {
             record_barrier(c, "client", id.as_str(), "", w)?;
             c.execute(
                 "DELETE FROM oauth_as_usage WHERE client_id=?1",
+                [id.as_str()],
+            )
+            .map_err(db_error)?;
+            c.execute(
+                "DELETE FROM oauth_as_cimd_public WHERE client_id=?1",
                 [id.as_str()],
             )
             .map_err(db_error)?;

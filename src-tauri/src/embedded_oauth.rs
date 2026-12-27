@@ -61,8 +61,10 @@ impl EmbeddedOAuth {
         cfg.revocation_endpoint = Some(format!("{issuer}/oauth/revoke"));
         cfg.scopes_supported = Some(vec![SCOPE.into()]);
         cfg.allowed_resources = Some(vec![resource.clone().into_boxed_str()].into_boxed_slice());
-        // Finite absolute lifetime bounds storage and revocation retention.
-        cfg.refresh_token_ttl = Some(Duration::from_secs(30 * 24 * 60 * 60));
+        // Long-lived owner grants; refresh rotation and replay revocation remain enabled.
+        cfg.access_token_ttl = Duration::from_secs(30 * 24 * 60 * 60);
+        cfg.refresh_token_ttl = None;
+        storage.promote_active_refresh(OWNER_SUBJECT, &resource)?;
         let mut registration = RegistrationConfig::new();
         registration.registration_endpoint = Some(format!("{issuer}/oauth/register"));
         registration.allowed_scopes = ScopeSet::parse(SCOPE)?;
@@ -235,24 +237,38 @@ impl EmbeddedOAuth {
                 ) {
                     return problem(StatusCode::UNAUTHORIZED, "invalid_client");
                 }
-                let Ok(allow_public) = self
-                    .chatgpt
-                    .ensure_client(self.server.store(), &id, None)
-                    .await
-                else {
-                    return problem(StatusCode::UNAUTHORIZED, "invalid_client");
-                };
                 // Select before verification. Never retry a failed assertion as public.
-                if allow_public
-                    && !parts.headers.contains_key(header::AUTHORIZATION)
+                let public_request = !parts.headers.contains_key(header::AUTHORIZATION)
                     && q.iter().filter(|(k, _)| k == "client_id").count() == 1
                     && !q.iter().any(|(k, _)| {
                         matches!(
                             k.as_ref(),
                             "client_assertion" | "client_assertion_type" | "client_secret"
                         )
-                    })
+                    });
+                // An already verified public client's rotating refresh token is
+                // sufficient authentication. Do not depend on live CIMD/JWKS
+                // fetches on this path. New codes and assertions still verify normally.
+                let allow_public = if public_request
+                    && grants[0].1 == "refresh_token"
+                    && self
+                        .server
+                        .store()
+                        .cimd_public_refresh(&id)
+                        .unwrap_or(false)
                 {
+                    true
+                } else {
+                    let Ok(allow_public) = self
+                        .chatgpt
+                        .ensure_client(self.server.store(), &id, None)
+                        .await
+                    else {
+                        return problem(StatusCode::UNAUTHORIZED, "invalid_client");
+                    };
+                    allow_public
+                };
+                if allow_public && public_request {
                     public_cimd = Some(id);
                 }
             }
@@ -367,13 +383,123 @@ mod tests {
         assert_eq!(token_resp.status(), 200);
         let token_json = json_body(token_resp).await;
         let access = token_json["access_token"].as_str().unwrap();
+        let refresh = token_json["refresh_token"].as_str().unwrap();
+        assert_eq!(token_json["expires_in"], 30 * 24 * 60 * 60);
         assert!(oauth.authenticated(access).await);
+        let store = oauth.server.store();
+        let record = store.get_refresh_token(refresh).await.unwrap().unwrap();
+        assert_eq!(record.expires_at, None);
+        assert!(store.authorized_clients().unwrap()[0].refresh_permanent);
+        // Simulate pre-upgrade finite, expired and spent grants in the
+        // isolated test database. Only the live grant is promoted.
+        let mut finite = (*record).clone();
+        let now = std::time::SystemTime::now();
+        finite.expires_at = Some(now + Duration::from_secs(60));
+        store.put_refresh_token(finite.clone()).await.unwrap();
+        let mut expired = finite.clone();
+        expired.refresh_token = "expired-fixture".into();
+        expired.expires_at = Some(now - Duration::from_secs(60));
+        store.put_refresh_token(expired.clone()).await.unwrap();
+        let mut spent = finite.clone();
+        spent.refresh_token = "spent-fixture".into();
+        spent.state = oauth_as::token::RefreshTokenState::Spent;
+        store.put_refresh_token(spent.clone()).await.unwrap();
+        assert!(!store.authorized_clients().unwrap()[0].refresh_permanent);
+        assert_eq!(
+            store
+                .promote_active_refresh(OWNER_SUBJECT, "https://other.example/mcp")
+                .unwrap(),
+            0
+        );
         drop(oauth);
         let oauth = create();
         assert!(
             oauth.authenticated(access).await,
             "must survive database reopen"
         );
+        let store = oauth.server.store();
+        assert_eq!(
+            store
+                .get_refresh_token(refresh)
+                .await
+                .unwrap()
+                .unwrap()
+                .expires_at,
+            None
+        );
+        assert_eq!(
+            *store
+                .get_refresh_token("expired-fixture")
+                .await
+                .unwrap()
+                .unwrap(),
+            expired
+        );
+        assert_eq!(
+            *store
+                .get_refresh_token("spent-fixture")
+                .await
+                .unwrap()
+                .unwrap(),
+            spent
+        );
+        assert!(store.authorized_clients().unwrap()[0].refresh_permanent);
+        assert_eq!(
+            store
+                .promote_active_refresh(OWNER_SUBJECT, &oauth.resource)
+                .unwrap(),
+            0
+        );
+        let refresh_form = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("grant_type", "refresh_token"),
+                ("client_id", id),
+                ("refresh_token", refresh),
+                ("resource", oauth.resource.as_str()),
+            ])
+            .finish();
+        let refresh_resp = oauth
+            .handle(
+                req(
+                    "POST",
+                    "/oauth/token",
+                    "application/x-www-form-urlencoded",
+                    refresh_form.clone(),
+                ),
+                None,
+                |_| ApprovalDecision::Deny,
+            )
+            .await;
+        assert_eq!(refresh_resp.status(), 200);
+        let refreshed = json_body(refresh_resp).await;
+        assert_eq!(refreshed["expires_in"], 30 * 24 * 60 * 60);
+        assert_ne!(refreshed["refresh_token"], refresh);
+        assert_eq!(
+            store
+                .get_refresh_token(refreshed["refresh_token"].as_str().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .expires_at,
+            None
+        );
+        let renewed_access = refreshed["access_token"].as_str().unwrap();
+        assert!(oauth.authenticated(renewed_access).await);
+        // A replay still revokes the whole family and both access tokens.
+        let replay = oauth
+            .handle(
+                req(
+                    "POST",
+                    "/oauth/token",
+                    "application/x-www-form-urlencoded",
+                    refresh_form,
+                ),
+                None,
+                |_| ApprovalDecision::Deny,
+            )
+            .await;
+        assert_eq!(replay.status(), 400);
+        assert!(!oauth.authenticated(renewed_access).await);
         let reuse = oauth
             .handle(
                 req(

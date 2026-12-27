@@ -361,7 +361,7 @@ async fn public_dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
                 Ok(bytes) => {
                     let _ = state.oauth_store.note_usage(&token);
                     mcp_transport(&state, &method, &bytes)
-                },
+                }
                 Err(_) => json_error(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "invalid_request",
@@ -380,6 +380,66 @@ async fn public_dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
             "server_error",
             "Remote access is unavailable",
         )
+    } else if path == "/oauth/token" && method == Method::POST {
+        // Read only the fixed grant label; never persist the request body.
+        let (parts, body) = request.into_parts();
+        match to_bytes(body, crate::embedded_oauth::MAX_OAUTH_BODY).await {
+            Ok(bytes) => {
+                let grant = url::form_urlencoded::parse(&bytes)
+                    .find(|(k, _)| k == "grant_type")
+                    .map(|(_, v)| match v.as_ref() {
+                        "authorization_code" => "authorization_code",
+                        "refresh_token" => "refresh_token",
+                        _ => "other",
+                    })
+                    .unwrap_or("missing");
+                let response = web
+                    .route(Request::from_parts(parts, Body::from(bytes)))
+                    .await;
+                let status = response.status().as_u16();
+                if response.status().is_success() {
+                    state.audit.oauth_token_result(grant, status, None);
+                    response
+                } else {
+                    let (parts, body) = response.into_parts();
+                    // OAuth errors are bounded JSON. Only allowlisted categories
+                    // are written; descriptions and any other values are discarded.
+                    match to_bytes(body, crate::embedded_oauth::MAX_OAUTH_BODY).await {
+                        Ok(bytes) => {
+                            let value: Value =
+                                serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                            let error = match value["error"].as_str() {
+                                Some("invalid_client") => "invalid_client",
+                                Some("invalid_grant") => "invalid_grant",
+                                Some("invalid_request") => "invalid_request",
+                                Some("invalid_scope") => "invalid_scope",
+                                Some("invalid_target") => "invalid_target",
+                                Some("unsupported_grant_type") => "unsupported_grant_type",
+                                Some("unauthorized_client") => "unauthorized_client",
+                                Some("rate_limited") => "rate_limited",
+                                Some("server_error") => "server_error",
+                                _ => "other",
+                            };
+                            state.audit.oauth_token_result(grant, status, Some(error));
+                            Response::from_parts(parts, Body::from(bytes))
+                        }
+                        Err(_) => {
+                            state.audit.oauth_token_result(grant, status, Some("other"));
+                            crate::embedded_oauth::problem(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "server_error",
+                            )
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                state
+                    .audit
+                    .oauth_token_result("unknown", 413, Some("invalid_request"));
+                crate::embedded_oauth::problem(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request")
+            }
+        }
     } else {
         web.route(request).await
     };
@@ -2599,10 +2659,14 @@ mod tests {
         state.tunnel_begin_start(TunnelMode::Named);
         state.tunnel_set_pid(42);
         assert!(state.public_web().is_none());
-        state.apply_named_route(41, Some("https://stale.example".into())).unwrap();
+        state
+            .apply_named_route(41, Some("https://stale.example".into()))
+            .unwrap();
         assert!(state.public_web().is_none());
         let route = crate::tunnel::extract_ingress_url(
-            r#"INF config={"ingress":[{"hostname":"airlock.example","service":"http://127.0.0.1:3334"}]}"#, 3334);
+            r#"INF config={"ingress":[{"hostname":"airlock.example","service":"http://127.0.0.1:3334"}]}"#,
+            3334,
+        );
         state.apply_named_route(42, route).unwrap();
         assert!(!state.public_auth_ready());
         let password = "test-only-password-123";
@@ -2937,7 +3001,9 @@ mod tests {
         assert_eq!(views.len(), 1);
         assert!(views[0].last_used_at.is_some());
         assert!(views[0].access_expires_at.is_some());
-        assert!(views[0].refresh_expires_at.is_some());
+        assert!(views[0].refresh_expires_at.is_none());
+        assert!(views[0].refresh_permanent);
+        assert_eq!(renewed["expires_in"], 30 * 24 * 60 * 60);
         let web = state.public_web().unwrap();
         let consents = web
             .oauth
@@ -2975,6 +3041,41 @@ mod tests {
         .await
         .unwrap();
         status("Revoked rotated token", &r, 401);
+        let invalid_refresh = form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", id),
+            ("refresh_token", renewed["refresh_token"].as_str().unwrap()),
+            ("resource", "https://airlock.example/mcp"),
+        ]);
+        let failed = send(
+            "POST",
+            "/oauth/token",
+            invalid_refresh,
+            "application/x-www-form-urlencoded",
+            "",
+            "",
+            ip,
+        )
+        .await
+        .unwrap();
+        status("Revoked refresh token", &failed, 400);
+        let audit = std::fs::read_to_string(state.data_dir.join("logs/oauth.jsonl")).unwrap();
+        let entries: Vec<Value> = audit
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(entries
+            .iter()
+            .any(|v| v["grantType"] == "refresh_token" && v["status"] == 200));
+        assert!(entries.iter().any(|v| v["grantType"] == "refresh_token"
+            && v["status"] == 400
+            && v["error"] == "invalid_grant"));
+        assert!(
+            !audit.contains(refresh)
+                && !audit.contains(access)
+                && !audit.contains(renewed_access)
+                && !audit.contains(renewed["refresh_token"].as_str().unwrap())
+        );
         let r = router(state.clone())
             .oneshot(
                 Request::builder()

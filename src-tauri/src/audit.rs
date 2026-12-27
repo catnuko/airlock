@@ -56,6 +56,17 @@ impl AuditLog {
         );
     }
 
+    // Only fixed protocol labels and status, never credentials or response details.
+    pub fn oauth_token_result(&self, grant: &str, status: u16, error: Option<&str>) {
+        self.append(
+            "oauth.jsonl",
+            &json!({
+                "ts": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                "grantType": grant, "status": status, "error": error,
+            }),
+        );
+    }
+
     pub fn operation(
         &self,
         tool: &str,
@@ -81,7 +92,15 @@ impl AuditLog {
         );
     }
 
-    pub fn shell(&self, command: &str, cwd: &str, ok: bool, exit_code: i32, stdout_len: usize, duration_ms: u128) {
+    pub fn shell(
+        &self,
+        command: &str,
+        cwd: &str,
+        ok: bool,
+        exit_code: i32,
+        stdout_len: usize,
+        duration_ms: u128,
+    ) {
         self.append(
             "shell.jsonl",
             &json!({

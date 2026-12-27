@@ -1898,7 +1898,7 @@
       clients.length + '</span></div><div class="owner-connections">' +
       (clients.map(function (client) {
         var active = client.accessExpiresAt > now;
-        var renewable = client.refreshExpiresAt > now;
+        var renewable = client.refreshPermanent === true || client.refreshExpiresAt > now;
         var status = active ? "可用" : renewable ? "可刷新" : "需重新连接";
         var id = esc(client.consentId);
         var expiry = function (t) { return t ? esc(fmtDate(t)) + (t <= now ? " 已过期" : " 到期") : "无有效令牌"; };
@@ -1909,7 +1909,7 @@
         return '<div class="owner-client-row"><span class="owner-client-icon">' + icon("terminal") + '</span><div class="owner-client-details">' +
           '<div class="owner-client-title"><strong>' + esc(client.name) + '</strong><span class="badge ' + (active ? "badge-green" : "") + '">' + status + '</span></div>' +
           '<div class="owner-activity"><span>授权 ' + esc(fmtDate(client.grantedAt)) + '</span><span>最近使用 ' + (client.lastUsedAt ? esc(fmtDate(client.lastUsedAt)) : "暂无记录") + '</span></div>' +
-          '<div class="owner-activity"><span>访问令牌 ' + expiry(client.accessExpiresAt) + '</span><span>刷新令牌 ' + expiry(client.refreshExpiresAt) + '</span></div>' +
+          '<div class="owner-activity"><span>访问令牌 ' + expiry(client.accessExpiresAt) + '</span><span>刷新令牌 ' + (client.refreshPermanent === true ? "长期有效" : expiry(client.refreshExpiresAt)) + '</span></div>' +
           '<div class="owner-client-id">' + esc(client.clientId) + '</div></div><div class="owner-actions">' +
           action("revoke","吊销") + action("remove","移除") + '</div></div>';
       }).join("") || '<div class="list-empty owner-empty">暂无已授权客户端</div>') + '</div></section>';

@@ -72,7 +72,7 @@ through a **single bash shell tool** to the AI clients you trust — no Node.js 
 | :--- | :--- |
 | 🐚 **单个跨平台 MCP 工具** | `bash` —— 执行 Shell 命令，`workspace` / `cwd` 受工作区白名单约束 |
 | 🔐 **OAuth 2.1 + PKCE** | 内置 OAuth 服务，RFC 8414 / RFC 9728 自动发现、动态客户端注册、ChatGPT 客户端元数据、远程强制 S256、精确回调匹配、刷新令牌轮换及即时吊销 |
-| 👤 **远程登录与两步验证** | 桌面端首次设密、Argon2 密码哈希、8 小时浏览器会话、可选 TOTP、失败限流；无需外部身份服务 |
+| 👤 **远程登录与两步验证** | 桌面端首次设密、Argon2 密码哈希、8 小时浏览器会话、可选 TOTP、失败限流；无需外部身份服务。远程 MCP 访问令牌有效期 30 天，长期刷新授权，可随时吊销 |
 | 🔗 **授权管理** | 统一列表展示远程客户端状态、授权与最近使用时间、令牌有效期，支持吊销和移除；旧本机 OAuth 记录折叠在高级区域 |
 | 🛡 **工作区白名单** | 对工作目录进行路径规范化与符号链接解析；这是工作目录约束，不是 shell 的文件系统沙箱 |
 | 🐚 **跨平台 Shell** | Windows 自动探测 Git Bash → PowerShell，`CREATE_NO_WINDOW` + 进程树超时清理；macOS/Linux 使用 `$SHELL` 与独立进程组 |
@@ -88,7 +88,7 @@ through a **single bash shell tool** to the AI clients you trust — no Node.js 
 
 ### 从 Release 安装
 
-> 本 README 展示 **v0.3.0 源码版本**。可用安装包及最新正式版本以 [Releases](https://github.com/catnuko/airlock/releases) 为准。
+> 本 README 对应 **v0.3.1 源码版本**。可用安装包及最新正式版本以 [Releases](https://github.com/catnuko/airlock/releases) 为准。
 > 当前发布构建支持 Windows x64 / macOS Apple Silicon（aarch64）；也可直接使用下方源码构建。
 
 发版后从 [Releases](https://github.com/catnuko/airlock/releases) 下载。两种形态都提供：
@@ -228,8 +228,8 @@ MCP 协议与 `bash` 工具、批量请求、未知方法错误码；隧道日�
 发版流程：
 
 ```bash
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.3.1
+git push origin v0.3.1
 ```
 
 ---
