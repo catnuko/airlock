@@ -113,6 +113,22 @@ impl SqliteOAuthStore {
             Ok(())
         })
     }
+    // Seed only a missing built-in public client, atomically. Do not replace
+    // previously verified assertion keys or an existing client's capabilities.
+    pub(crate) fn put_builtin_public_cimd(&self, client: Client) -> Result<()> {
+        self.write(|c| {
+            if get::<Client>(c, "client", client.client_id.as_str())?.is_none() {
+                put_client(c, &client)?;
+                c.execute(
+                    "INSERT INTO oauth_as_cimd_public(client_id,allowed) VALUES(?1,1)
+                    ON CONFLICT(client_id) DO UPDATE SET allowed=excluded.allowed",
+                    [client.client_id.as_str()],
+                )
+                .map_err(db_error)?;
+            }
+            Ok(())
+        })
+    }
     pub(crate) fn cimd_public_refresh(&self, id: &str) -> Result<bool> {
         self.read(|c| {
             c.query_row(

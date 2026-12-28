@@ -6,12 +6,35 @@ use oauth_as::{AssertionKeys, Client, ClientAuth, GrantType, Jwk, JwsAlg};
 use std::{io::Read, time::Instant};
 
 const ROOT: &str = "https://chatgpt.com/oauth/";
+pub(super) const DEFAULT_CLIENT_ID: &str = "https://chatgpt.com/oauth/client.json";
+const DEFAULT_REDIRECT: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
 const KEYS: &str = "https://chatgpt.com/oauth/jwks.json";
 
-fn callback(id: &str) -> Option<String> {
+/// The default ChatGPT client document explicitly supports public ("none")
+/// authentication in addition to private_key_jwt. Pin only its exact client ID
+/// and callback as a built-in public registration, so a fresh installation
+/// does not need outbound access to ChatGPT for the PKCE public flow.
+/// Signed exchanges still require live, verified metadata and signing keys.
+pub(super) fn register_default_client(store: &SqliteOAuthStore, redirect: &str) -> Result<()> {
+    ensure!(redirect == DEFAULT_REDIRECT, "redirect URI mismatch");
+    let scope = ScopeSet::parse(SCOPE)?;
+    store.put_builtin_public_cimd(Client {
+        client_id: ClientId::new(DEFAULT_CLIENT_ID),
+        auth: ClientAuth::Public,
+        grant_types: vec![GrantType::AuthorizationCode, GrantType::RefreshToken],
+        redirect_uris: vec![DEFAULT_REDIRECT.into()],
+        allowed_scopes: scope.clone(),
+        default_scopes: scope,
+        name: Some("ChatGPT".into()),
+        registration: None,
+    })?;
+    Ok(())
+}
+
+pub(super) fn callback(id: &str) -> Option<String> {
     let path = id.strip_prefix(ROOT)?;
     if path == "client.json" {
-        return Some("https://chatgpt.com/connector_platform_oauth_redirect".into());
+        return Some(DEFAULT_REDIRECT.into());
     }
     let tag = path.strip_suffix("/client.json")?;
     if !(1..=128).contains(&tag.len())
@@ -130,6 +153,11 @@ mod tests {
         let origin = std::env::var("AIRLOCK_TEST_ORIGIN")
             .unwrap_or_else(|_| "https://airlock.example".into());
         let oauth = EmbeddedOAuth::new(&origin, store).unwrap();
+        assert!(oauth
+            .chatgpt
+            .ensure_client(oauth.server.store(), &id, None)
+            .await
+            .unwrap());
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         use sha2::{Digest, Sha256};
         let verifier = "x".repeat(43);
@@ -232,6 +260,179 @@ mod tests {
             .status()
             .is_success());
     }
+    #[tokio::test]
+    async fn default_client_fresh_install_offline_roundtrip() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth.db");
+        let create = || {
+            EmbeddedOAuth::new(
+                "https://airlock.example",
+                SqliteOAuthStore::new(crate::db::OAuthDb::open(&path).unwrap()).unwrap(),
+            )
+            .unwrap()
+        };
+        let oauth = create();
+        assert!(oauth
+            .server
+            .store()
+            .get_client(&ClientId::new(DEFAULT_CLIENT_ID))
+            .await
+            .unwrap()
+            .is_none());
+        let verifier = "v".repeat(43);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let authorize = |redirect: &str, method: &str| {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([
+                    ("response_type", "code"),
+                    ("client_id", DEFAULT_CLIENT_ID),
+                    ("redirect_uri", redirect),
+                    ("scope", SCOPE),
+                    ("code_challenge", challenge.as_str()),
+                    ("code_challenge_method", method),
+                    ("resource", "https://airlock.example/mcp"),
+                    ("state", "fresh-install"),
+                    ("ui_locales", "zh-CN"),
+                ])
+                .finish();
+            Request::builder()
+                .uri(format!("/oauth/authorize?{query}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        // Reject missing owner login, a lookalike callback and weaker PKCE
+        // before creating any registration.
+        for (redirect, method, subject) in [
+            (DEFAULT_REDIRECT, "S256", None),
+            (
+                "https://chatgpt.com.evil.test/connector_platform_oauth_redirect",
+                "S256",
+                Some(OWNER_SUBJECT.into()),
+            ),
+            (DEFAULT_REDIRECT, "plain", Some(OWNER_SUBJECT.into())),
+        ] {
+            let res = oauth
+                .handle(authorize(redirect, method), subject, |_| {
+                    ApprovalDecision::ApproveAndRemember
+                })
+                .await;
+            assert_eq!(res.status(), 400);
+        }
+        assert!(oauth
+            .server
+            .store()
+            .get_client(&ClientId::new(DEFAULT_CLIENT_ID))
+            .await
+            .unwrap()
+            .is_none());
+        let issue = || async {
+            let res = oauth
+                .handle(
+                    authorize(DEFAULT_REDIRECT, "S256"),
+                    Some(OWNER_SUBJECT.into()),
+                    |_| ApprovalDecision::ApproveAndRemember,
+                )
+                .await;
+            assert!(res.status().is_redirection(), "{}", res.status());
+            let callback =
+                url::Url::parse(res.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+            assert_eq!(
+                callback.origin().ascii_serialization(),
+                "https://chatgpt.com"
+            );
+            assert_eq!(callback.path(), "/connector_platform_oauth_redirect");
+            assert!(callback
+                .query_pairs()
+                .any(|(k, v)| k == "state" && v == "fresh-install"));
+            callback
+                .query_pairs()
+                .find(|(k, _)| k == "code")
+                .unwrap()
+                .1
+                .into_owned()
+        };
+        let token_request = |body: String| {
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let exchange = |code: &str, proof: &str| {
+            url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([
+                    ("grant_type", "authorization_code"),
+                    ("client_id", DEFAULT_CLIENT_ID),
+                    ("redirect_uri", DEFAULT_REDIRECT),
+                    ("code", code),
+                    ("code_verifier", proof),
+                    ("resource", "https://airlock.example/mcp"),
+                ])
+                .finish()
+        };
+        let code = issue().await;
+        let res = oauth
+            .handle(
+                token_request(exchange(&code, &"z".repeat(43))),
+                None,
+                |_| ApprovalDecision::Deny,
+            )
+            .await;
+        assert!(!res.status().is_success());
+        let code = issue().await;
+        let form = exchange(&code, &verifier);
+        let res = oauth
+            .handle(token_request(form.clone()), None, |_| {
+                ApprovalDecision::Deny
+            })
+            .await;
+        assert_eq!(res.status(), 200);
+        let tokens: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), MAX_OAUTH_BODY).await.unwrap())
+                .unwrap();
+        assert!(
+            oauth
+                .authenticated(tokens["access_token"].as_str().unwrap())
+                .await
+        );
+        // No network metadata cache was ever populated, even with a new client.
+        assert!(oauth.chatgpt.0.lock().await.is_empty());
+        assert!(matches!(
+            oauth
+                .server
+                .store()
+                .get_client(&ClientId::new(DEFAULT_CLIENT_ID))
+                .await
+                .unwrap()
+                .unwrap()
+                .auth,
+            ClientAuth::Public
+        ));
+        drop(oauth);
+        let oauth = create();
+        let refresh = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("grant_type", "refresh_token"),
+                ("client_id", DEFAULT_CLIENT_ID),
+                ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+                ("resource", "https://airlock.example/mcp"),
+            ])
+            .finish();
+        let res = oauth
+            .handle(token_request(refresh), None, |_| ApprovalDecision::Deny)
+            .await;
+        assert_eq!(res.status(), 200);
+        assert!(oauth.chatgpt.0.lock().await.is_empty());
+        // A replay is rejected (and deliberately revokes the token family).
+        let replay = oauth
+            .handle(token_request(form), None, |_| ApprovalDecision::Deny)
+            .await;
+        assert!(!replay.status().is_success());
+    }
+
     #[test]
     fn public_requires_explicit_metadata() {
         assert!(!supports_public(
@@ -260,6 +461,17 @@ mod tests {
 #[cfg(test)]
 #[tokio::test]
 async fn signed_chatgpt_roundtrip() {
+    signed_roundtrip("https://chatgpt.com/oauth/demo123/client.json").await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn signed_default_chatgpt_roundtrip() {
+    signed_roundtrip(DEFAULT_CLIENT_ID).await;
+}
+
+#[cfg(test)]
+async fn signed_roundtrip(id: &str) {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as b64, Engine};
     use oauth_as::{JwsSignature, JwsSigner};
     use sha2::{Digest, Sha256};
@@ -268,7 +480,6 @@ async fn signed_chatgpt_roundtrip() {
         SqliteOAuthStore::new(crate::db::OAuthDb::open(&dir.path().join("test.db")).unwrap())
             .unwrap();
     let oauth = EmbeddedOAuth::new("https://airlock.example", store).unwrap();
-    let id = "https://chatgpt.com/oauth/demo123/client.json";
     let redirect = callback(id).unwrap();
     let signer = oauth_as::RsaSigner::generate("test", 2048, &mut rand::rngs::OsRng).unwrap();
     let mut key = json!(signer.public_jwk());

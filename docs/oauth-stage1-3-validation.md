@@ -105,3 +105,20 @@ fixture remote_login_card=True  remote_clients=True  change_action=True
 - 桌面访问日志显示两次授权后均出现 POST /oauth/token，Content-Length 为 377，SQLite 有授权码和同意记录，没有访问令牌。没有采集请求正文。按实际客户端 ID 和资源地址、64 字符测试授权码和 43 字符 PKCE verifier 构造的无断言请求同为 377 字节，属于基于日志的推断。
 - 校验 ChatGPT 官方元数据声明的认证方式。仅已校验的双模式客户端在无认证头、无断言、无客户端密钥时采用请求内的 public client 视图，不回写公钥记录。无效签名不重试为公开客户端。
 - live_chatgpt_metadata 使用真实客户端文档和 JWKS、独立临时库、本地构造请求。授权 302，377 字节换令牌 200，刷新 200，重复授权码被拒。尚需真实客户端复测。
+
+## v0.3.3: default ChatGPT client on a fresh offline/limited-network host
+
+The official default document at `https://chatgpt.com/oauth/client.json`
+explicitly declares both `none` and `private_key_jwt`. Airlock now seeds
+only this exact client ID and its exact official callback as a built-in public
+client, after owner login. Public authorization-code + S256 and refresh no
+longer need a live CIMD/JWKS fetch. The existing owner consent, PKCE, resource,
+rotation and replay protections remain. Existing registrations are not replaced.
+Signed requests still require verified live metadata and keys; a failed
+assertion never falls back to public auth. Dedicated CIMD IDs still use the
+restricted online verification flow.
+
+Regression: fresh SQLite, owner/redirect/PKCE rejection, code exchange,
+restart and refresh without metadata cache, code replay rejection, and signed
+assertions for both the default and dedicated client. Both Windows and macOS
+release jobs run these regressions before building.

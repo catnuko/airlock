@@ -67,6 +67,9 @@ jobs:
       - name: Install Tauri CLI
         run: npm install
 
+      - name: OAuth fresh-install and signed-client regression
+        working-directory: src-tauri
+        run: cargo test --locked --lib chatgpt_client
       - name: Require macOS updater signing key
         if: runner.os == 'macOS'
         env:

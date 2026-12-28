@@ -171,13 +171,20 @@ impl EmbeddedOAuth {
                 };
                 if id.starts_with("https://") {
                     if subject.as_deref() != Some(OWNER_SUBJECT)
-                        || self
-                            .chatgpt
-                            .ensure_client(self.server.store(), id, Some(redirect))
-                            .await
-                            .is_err()
+                        || chatgpt_client::callback(id).as_deref() != Some(redirect)
                     {
                         return problem(StatusCode::BAD_REQUEST, "invalid_client");
+                    }
+                    let registered = if id == chatgpt_client::DEFAULT_CLIENT_ID {
+                        chatgpt_client::register_default_client(self.server.store(), redirect)
+                    } else {
+                        self.chatgpt
+                            .ensure_client(self.server.store(), id, Some(redirect))
+                            .await
+                            .map(|_| ())
+                    };
+                    if registered.is_err() {
+                        return client_verification_failed(StatusCode::BAD_REQUEST);
                     }
                 }
                 let registered = self.server.store().get_client(&ClientId::new(id)).await;
@@ -246,11 +253,11 @@ impl EmbeddedOAuth {
                             "client_assertion" | "client_assertion_type" | "client_secret"
                         )
                     });
-                // An already verified public client's rotating refresh token is
-                // sufficient authentication. Do not depend on live CIMD/JWKS
-                // fetches on this path. New codes and assertions still verify normally.
+                // The built-in default public client uses exact callback + S256
+                // for new codes. Previously verified public refresh tokens also
+                // work offline. Signed exchanges are never treated as public.
                 let allow_public = if public_request
-                    && grants[0].1 == "refresh_token"
+                    && (id == chatgpt_client::DEFAULT_CLIENT_ID || grants[0].1 == "refresh_token")
                     && self
                         .server
                         .store()
@@ -264,7 +271,7 @@ impl EmbeddedOAuth {
                         .ensure_client(self.server.store(), &id, None)
                         .await
                     else {
-                        return problem(StatusCode::UNAUTHORIZED, "invalid_client");
+                        return client_verification_failed(StatusCode::UNAUTHORIZED);
                     };
                     allow_public
                 };
@@ -299,6 +306,15 @@ pub fn json_response(status: StatusCode, value: Value) -> Response<Body> {
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(value.to_string()))
         .expect("valid response")
+}
+fn client_verification_failed(status: StatusCode) -> Response<Body> {
+    json_response(
+        status,
+        json!({
+            "error": "invalid_client",
+            "error_description": "Airlock could not verify or register the client; check local OAuth storage and HTTPS access to chatgpt.com."
+        }),
+    )
 }
 pub fn problem(status: StatusCode, error: &str) -> Response<Body> {
     json_response(status, json!({"error":error}))
