@@ -592,6 +592,7 @@
     var tc = ui.snapshot.tunnelConfig || {};
     var draft = ui.draft;
     if (draft.mode !== (tc.mode || "quick")) return true;
+    if ((draft.tunnel.protocol || "auto") !== (tc.protocol || "auto")) return true;
     if (String(draft.tunnel.cfToken || "").trim() !== "") return true;
     if (String(draft.tunnel.ngrokToken || "").trim() !== "") return true;
     if (String(draft.tunnel.ngrokDomain || "") !== String(tc.ngrokDomain || "")) return true;
@@ -620,6 +621,7 @@
     var tc = ui.snapshot.tunnelConfig || {};
     ui.draft.mode = tc.mode || "quick";
     ui.draft.tunnel = {
+      protocol: tc.protocol || "auto",
       cfToken: "",
       ngrokToken: "",
       ngrokDomain: tc.ngrokDomain || ""
@@ -1459,6 +1461,13 @@
     } else if (mode === "named") {
       fields =
         '<div>' +
+        '<label class="field">' +
+        '<span class="field-label">隧道协议</span>' +
+        '<select class="select" data-draft="tunnel.protocol">' +
+        [["auto", "自动（默认）"], ["http2", "HTTP/2（TCP）"], ["quic", "QUIC（UDP）"]].map(function (item) {
+          return '<option value="' + item[0] + '"' + (draft.tunnel.protocol === item[0] ? " selected" : "") + '>' + item[1] + '</option>';
+        }).join("") +
+        '</select><span class="field-hint">UDP 不稳定时可选 HTTP/2。停止隧道后保存，再重新启动。</span></label>' +
         '<label class="field">' +
         '<span class="field-label"><span>Cloudflare Tunnel Token</span>' +
         (tunnelConfig.hasCloudflareToken ? '<span class="saved-tag">已保存</span>' : "") +
@@ -2542,6 +2551,7 @@
     var tunnelConfig = ui.snapshot.tunnelConfig;
     var patch = { mode: mode };
     if (mode === "named") {
+      patch.protocol = ui.draft.tunnel.protocol || "auto";
       var cloudflareToken = String(ui.draft.tunnel.cfToken || "").trim();
       if (!cloudflareToken && !tunnelConfig.hasCloudflareToken) {
         showToast("请填写 Cloudflare Tunnel Token", "error");
@@ -2571,6 +2581,10 @@
   async function saveTunnel() {
     if (!ensureInteractive()) return;
     if (ui.busy || !ui.snapshot) return;
+    if (["running", "starting"].indexOf(ui.snapshot.tunnel.status) >= 0) {
+      showToast("请先停止隧道，再保存设置。", "error");
+      return;
+    }
     var patch = buildTunnelPatch();
     if (!patch) return;
     ui.busy = "save_tunnel_config";

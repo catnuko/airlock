@@ -236,6 +236,21 @@ pub enum TunnelMode {
     Ngrok,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelProtocol {
+    #[default]
+    Auto,
+    Http2,
+    Quic,
+}
+
+impl TunnelProtocol {
+    pub fn label(self) -> &'static str {
+        match self { Self::Auto => "auto", Self::Http2 => "http2", Self::Quic => "quic" }
+    }
+}
+
 impl TunnelMode {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -249,6 +264,7 @@ impl TunnelMode {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TunnelConfig {
+    pub protocol: TunnelProtocol,
     pub mode: TunnelMode,
     pub cloudflare_token: String,
     pub fixed_url: String,
@@ -287,6 +303,7 @@ impl TunnelConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelConfigPatch {
+    pub protocol: Option<TunnelProtocol>,
     #[serde(default)]
     pub mode: Option<TunnelMode>,
     #[serde(default)]
@@ -301,6 +318,7 @@ pub struct TunnelConfigPatch {
 
 impl TunnelConfigPatch {
     pub fn apply(self, current: &mut TunnelConfig) {
+        if let Some(protocol) = self.protocol { current.protocol = protocol; }
         if let Some(mode) = self.mode {
             current.mode = mode;
         }
@@ -623,6 +641,7 @@ mod tests {
             ..Default::default()
         };
         let patch = TunnelConfigPatch {
+            protocol: Some(TunnelProtocol::Http2),
             mode: Some(TunnelMode::Ngrok),
             cloudflare_token: Some("   ".into()),
             ngrok_auth_token: None,
@@ -630,6 +649,8 @@ mod tests {
             fixed_url: Some("https://mcp.example.com/".into()),
         };
         patch.apply(&mut cfg);
+        assert_eq!(cfg.protocol, TunnelProtocol::Http2);
+        assert_eq!(serde_json::from_str::<TunnelConfig>("{}").unwrap().protocol, TunnelProtocol::Auto);
         assert_eq!(cfg.mode, TunnelMode::Ngrok);
         assert_eq!(cfg.cloudflare_token, "cf-secret");
         assert_eq!(cfg.ngrok_auth_token, "ng-secret");

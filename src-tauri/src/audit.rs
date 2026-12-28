@@ -23,6 +23,18 @@ impl AuditLog {
         Ok(Self { dir })
     }
 
+    pub fn diagnostic(&self, event: &str, pid: u32, detail: &str) {
+        self.append("tunnel.jsonl", &json!({
+            "ts": Utc::now().to_rfc3339(), "event": event, "pid": pid, "detail": detail
+        }));
+    }
+
+    pub fn request_phase(&self, id: u64, phase: &str, elapsed: u128, status: u16) {
+        self.append("requests.jsonl", &json!({
+            "ts": Utc::now().to_rfc3339(), "id": id, "phase": phase, "elapsedMs": elapsed, "status": status
+        }));
+    }
+
     pub fn access(
         &self,
         method: &str,

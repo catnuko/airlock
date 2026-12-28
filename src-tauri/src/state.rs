@@ -80,6 +80,7 @@ pub struct AppState {
     config: Mutex<ServerConfig>,
     tunnel_config: Mutex<TunnelConfig>,
     server: Mutex<ServerRuntime>,
+    pub tunnel_generation: Mutex<u64>,
     tunnel: Mutex<TunnelRuntime>,
     installing_cloudflared: AtomicBool,
     emitter: Mutex<Option<Emitter>>,
@@ -117,6 +118,7 @@ impl AppState {
             config: Mutex::new(config.clone()),
             tunnel_config: Mutex::new(tunnel_config.clone()),
             server: Mutex::new(ServerRuntime::new(config.port)),
+            tunnel_generation: Mutex::new(0),
             tunnel: Mutex::new(TunnelRuntime::new(tunnel_config.mode)),
             installing_cloudflared: AtomicBool::new(false),
             emitter: Mutex::new(None),
@@ -507,6 +509,7 @@ impl AppState {
             tools: TOOL_NAMES.iter().map(|name| name.to_string()).collect(),
             config,
             tunnel_config: TunnelConfigView {
+                protocol: tunnel_config.protocol,
                 mode: tunnel_config.mode,
                 has_cloudflare_token: !tunnel_config.cloudflare_token.is_empty(),
                 cloudflare_token_preview: secret_preview(&tunnel_config.cloudflare_token),
@@ -620,6 +623,7 @@ fn token_view(token: &TokenRecord, now: i64) -> OAuthTokenView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelConfigView {
+    pub protocol: config::TunnelProtocol,
     pub mode: TunnelMode,
     pub has_cloudflare_token: bool,
     pub cloudflare_token_preview: String,
@@ -1039,7 +1043,7 @@ mod tests {
                 "hasNgrokAuthToken",
                 "mode",
                 "ngrokAuthTokenPreview",
-                "ngrokDomain"
+                "ngrokDomain", "protocol"
             ]
         );
         assert_eq!(

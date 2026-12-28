@@ -71,8 +71,32 @@ pub async fn serve(
 }
 
 async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> Resp {
-    let response = dispatch(state, request).await;
+    if !matches!(request.uri().path(), "/mcp" | "/mcp/") {
+        return with_cors(dispatch(state, request).await);
+    }
+    let trace = RequestTrace(rand::random(), std::time::Instant::now());
+    let mut request = request;
+    request.extensions_mut().insert(trace);
+    trace.record(&state, "received", 0);
+    let mut guard = TraceGuard(&state, trace, false);
+    let response = dispatch(state.clone(), request).await;
+    trace.record(&state, "response_ready", response.status().as_u16());
+    guard.2 = true;
     with_cors(response)
+}
+
+#[derive(Clone, Copy)]
+struct RequestTrace(u64, std::time::Instant);
+impl RequestTrace {
+    fn record(self, state: &AppState, phase: &str, status: u16) {
+        state.audit.request_phase(self.0, phase, self.1.elapsed().as_millis(), status);
+    }
+}
+struct TraceGuard<'a>(&'a AppState, RequestTrace, bool);
+impl Drop for TraceGuard<'_> {
+    fn drop(&mut self) {
+        if !self.2 { self.1.record(self.0, "cancelled", 0); }
+    }
 }
 
 async fn dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
@@ -93,6 +117,7 @@ async fn dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
     } else {
         path.as_str()
     };
+    let trace = request.extensions().get::<RequestTrace>().copied();
     let query = request.uri().query().unwrap_or("").to_string();
     let base = base_url(request.headers(), state.server_port());
 
@@ -232,12 +257,23 @@ async fn dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
         ("GET", "/oauth/authorize") => authorize_page(&state, &query),
         ("POST", "/oauth/authorize") => authorize_decision(&state, &headers, &body),
         ("POST", "/oauth/token") => issue_token(&state, &headers, &body),
-        (_, "/mcp") => mcp_endpoint(&state, &method, &headers, &body, &base),
+        (_, "/mcp") => run_mcp(state, trace, move |state| mcp_endpoint(state, &method, &headers, &body, &base)).await,
         _ => {
             state.push_server_log(format!("HTTP 404: {method} {path}"));
             json_error(StatusCode::NOT_FOUND, "not_found", "Unknown endpoint")
         }
     }
+}
+
+async fn run_mcp(state: Arc<AppState>, trace: Option<RequestTrace>,
+    work: impl FnOnce(&AppState) -> Resp + Send + 'static) -> Resp {
+    if let Some(t) = trace { t.record(&state, "queued", 0); }
+    tokio::task::spawn_blocking(move || {
+        if let Some(t) = trace { t.record(&state, "executing", 0); }
+        let response = work(&state);
+        if let Some(t) = trace { t.record(&state, "executed", response.status().as_u16()); }
+        response
+    }).await.unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "MCP worker failed"))
 }
 
 fn is_local_request(_state: &AppState, headers: &HeaderMap) -> bool {
@@ -328,6 +364,7 @@ async fn public_dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
         );
     }
     let response = if path == "/mcp" || path == "/mcp/" {
+        let trace = request.extensions().get::<RequestTrace>().copied();
         let token = request
             .headers()
             .get(header::AUTHORIZATION)
@@ -360,7 +397,8 @@ async fn public_dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
             match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
                 Ok(bytes) => {
                     let _ = state.oauth_store.note_usage(&token);
-                    mcp_transport(&state, &method, &bytes)
+                    let method = method.clone();
+                    run_mcp(state.clone(), trace, move |state| mcp_transport(state, &method, &bytes)).await
                 }
                 Err(_) => json_error(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -2228,6 +2266,34 @@ mod tests {
         assert_eq!(revoked.status, StatusCode::UNAUTHORIZED);
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn ping_completes_while_shell_is_running() {
+        let (dir, state) = state();
+        let token = seed_token(&state);
+        let worker = state.clone();
+        let auth = token.clone();
+        let slow = tokio::spawn(async move {
+            json_call(&worker, "/mcp", json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "bash", "arguments": {
+                    "command": "touch started && sleep 2 && touch finished"
+                }}
+            }), Some(&auth)).await
+        });
+        for _ in 0..300 {
+            if dir.path().join("started").exists() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(dir.path().join("started").exists());
+        let ping = json_call(&state, "/mcp",
+            json!({"jsonrpc":"2.0","id":2,"method":"ping"}), Some(&token)).await;
+        assert_eq!(ping.status, StatusCode::OK);
+        assert!(!dir.path().join("finished").exists());
+        assert_eq!(slow.await.unwrap().json()["result"]["isError"], false);
+        assert!(dir.path().join("finished").exists());
+    }
+
     #[tokio::test]
     async fn mcp_initializes_lists_only_bash_tool_and_calls_it() {
         let (_dir, state) = state();
@@ -2246,6 +2312,12 @@ mod tests {
         )
         .await;
         assert_eq!(init.status, StatusCode::OK);
+        let trace = std::fs::read_to_string(_dir.path().join("logs/requests.jsonl")).unwrap();
+        let rows: Vec<Value> = trace.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows.iter().map(|row| row["phase"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["received", "queued", "executing", "executed", "response_ready"]);
+        assert!(rows.iter().all(|row| row["id"] == rows[0]["id"]));
+        assert!(!trace.contains(&token));
         assert_eq!(init.json()["result"]["protocolVersion"], "2025-06-18");
         assert!(init.json()["result"]["capabilities"]["tools"].is_object());
         assert_eq!(init.json()["result"]["serverInfo"]["name"], "Airlock");

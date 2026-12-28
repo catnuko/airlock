@@ -120,6 +120,13 @@ pub fn sanitize(text: &str, secrets: &[&str]) -> String {
 
 /// Start the tunnel selected by the persisted configuration.
 pub fn start(state: &Arc<AppState>) -> Result<(), String> {
+    let mut generation = state.tunnel_generation.lock().unwrap_or_else(|e| e.into_inner());
+    if state.tunnel_pid().is_some() { return Ok(()); }
+    *generation += 1;
+    launch(state, *generation, 0)
+}
+
+fn launch(state: &Arc<AppState>, generation: u64, attempt: u32) -> Result<(), String> {
     let current = state.tunnel_status();
     if current == "running" || current == "starting" {
         return Ok(());
@@ -137,6 +144,8 @@ pub fn start(state: &Arc<AppState>) -> Result<(), String> {
     let port = state.server_port();
     let binaries = detect_binaries(&state.data_dir);
 
+    let metrics = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|socket| socket.local_addr()).map_err(|e| e.to_string())?;
     let (exe, args, preset_url) = match mode {
         TunnelMode::Quick => {
             let exe = binaries.cloudflared.clone().ok_or_else(|| {
@@ -163,6 +172,8 @@ pub fn start(state: &Arc<AppState>) -> Result<(), String> {
                 exe,
                 vec![
                     "tunnel".to_string(),
+                    "--protocol".into(), tunnel_config.protocol.label().into(),
+                    "--metrics".into(), metrics.to_string(),
                     "run".to_string(),
                     "--token".to_string(),
                     tunnel_config.cloudflare_token.clone(),
@@ -224,6 +235,11 @@ pub fn start(state: &Arc<AppState>) -> Result<(), String> {
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child: Child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -236,6 +252,43 @@ pub fn start(state: &Arc<AppState>) -> Result<(), String> {
 
     let pid = child.id();
     state.tunnel_set_pid(pid);
+    state.audit.diagnostic("start", pid, tunnel_config.protocol.label());
+    let started = std::time::Instant::now();
+    let health = Arc::clone(state);
+    std::thread::spawn(move || {
+        let mut failures = 0;
+        let mut confirmed = false;
+        let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(3)).build();
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            if health.tunnel_pid() != Some(pid) { break; }
+            let status = match agent.get(&format!("http://{metrics}/ready")).call() {
+                Ok(resp) => Some(resp.status()),
+                Err(ureq::Error::Status(code, _)) => Some(code),
+                Err(_) => None,
+            };
+            let _guard = health.tunnel_generation.lock().unwrap_or_else(|e| e.into_inner());
+            if *_guard != generation || health.tunnel_pid() != Some(pid) { break; }
+            if failures == 0 && status != Some(200) {
+                health.audit.diagnostic("probe_failed", pid, &format!("{status:?}"));
+            } else if failures > 0 && status == Some(200) {
+                health.audit.diagnostic("recovered", pid, "ready");
+            }
+            confirmed |= matches!(status, Some(200 | 503));
+            if !confirmed {
+                if failures == 0 { health.push_tunnel_log("健康检查端点暂不可用，尚未启用自动重启"); }
+                failures = 1;
+                continue;
+            }
+            failures = next_failures(failures, status);
+            if failures >= 6 && health.tunnel_status() == "running" {
+                health.audit.diagnostic("restart", pid, "six failed probes");
+                health.push_tunnel_log("隧道连续六次健康检查失败，正在重启");
+                kill_tree(pid);
+                break;
+            }
+        }
+    });
     if let Some(url) = preset_url {
         state.tunnel_set_public_url_if_empty(url);
     }
@@ -256,7 +309,10 @@ pub fn start(state: &Arc<AppState>) -> Result<(), String> {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(60));
         if let Some(state) = weak.upgrade() {
-            if state.fail_pending_route(pid, &format!("60 秒内未收到固定域名，请检查 Token、网络和指向 http://127.0.0.1:{port} 的 Cloudflare 路由")) {
+            let guard = state.tunnel_generation.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == generation && state.tunnel_pid() == Some(pid) && state.tunnel_status() == "starting" {
+                state.audit.diagnostic("route_timeout", pid, "60s");
+                state.push_tunnel_log(format!("60 秒内未收到固定域名，请检查网络和指向 http://127.0.0.1:{port} 的路由"));
                 kill_tree(pid);
             }
         }
@@ -265,17 +321,30 @@ pub fn start(state: &Arc<AppState>) -> Result<(), String> {
     std::thread::spawn(move || {
         let status = child.wait();
         let code = status.ok().and_then(|status| status.code());
-        if code != Some(0) && monitor_state.tunnel_pid() == Some(pid) && monitor_state.tunnel_status() != "error" {
-            monitor_state.push_tunnel_log(format!(
-                "Tunnel process exited unexpectedly (code {code:?})"
-            ));
-            monitor_state.tunnel_mark_error(format!(
-                "Tunnel process exited with code {}",
-                code.map(|code| code.to_string())
-                    .unwrap_or_else(|| "unknown".to_string())
-            ));
+        let state = monitor_state;
+        state.audit.diagnostic("exit", pid, &format!("{code:?}"));
+        let guard = state.tunnel_generation.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != generation || state.tunnel_pid() != Some(pid) { return; }
+        let retry = state.tunnel_status() != "error" && state.server_running();
+        state.tunnel_exited(pid, code);
+        if !retry { return; }
+        let attempt = if started.elapsed() >= Duration::from_secs(300) { 0 } else { attempt };
+        if attempt >= 5 {
+            state.tunnel_mark_error("隧道连续重启失败，已暂停自动恢复，请检查网络和配置");
+            state.audit.diagnostic("paused", pid, "retry limit");
+            return;
         }
-        monitor_state.tunnel_exited(pid, code);
+        let delay = 2u64 << attempt;
+        state.tunnel_mark_error(format!("隧道中断，{delay} 秒后自动重连"));
+        state.audit.diagnostic("retry_scheduled", pid, &delay.to_string());
+        drop(guard);
+        std::thread::sleep(Duration::from_secs(delay));
+        let guard = state.tunnel_generation.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == generation && state.server_running() && state.tunnel_pid().is_none() {
+            if let Err(e) = launch(&state, generation, attempt + 1) {
+                state.tunnel_mark_error(e);
+            }
+        }
     });
 
     Ok(())
@@ -306,6 +375,10 @@ fn spawn_pump<R: Read + Send + 'static>(
             let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
             let safe = sanitize(&line, &secret_refs);
             state.push_tunnel_log(&safe);
+            // Persist only fixed event labels. Raw configuration lines can carry credentials.
+            if let Some(event) = connection_event(&safe) {
+                state.audit.diagnostic(event, pid, "");
+            }
 
             match mode {
                 TunnelMode::Quick => {
@@ -404,7 +477,22 @@ pub fn extract_ingress_url(line: &str, port: u16) -> Option<String> {
     found
 }
 
+fn connection_event(line: &str) -> Option<&'static str> {
+    if line.contains("Registered tunnel connection") { Some("connected") }
+    else if line.contains("Retrying connection") { Some("retry") }
+    else if line.contains("Connection terminated") || line.contains("Failed to serve tunnel connection") { Some("disconnected") }
+    else if line.contains("timeout") { Some("timeout") }
+    else { None }
+}
+
+fn next_failures(count: u32, status: Option<u16>) -> u32 {
+    match status { Some(503) | None => count + 1, _ => 0 }
+}
+
 pub fn stop(state: &Arc<AppState>) {
+    let mut generation = state.tunnel_generation.lock().unwrap_or_else(|e| e.into_inner());
+    *generation += 1;
+    state.audit.diagnostic("stop", state.tunnel_pid().unwrap_or_default(), "manual");
     state.push_tunnel_log("Stopping tunnel");
     let pid = state.tunnel_pid();
     if let Some(pid) = pid {
@@ -578,6 +666,54 @@ fn extract_cloudflared_from_tgz(reader: impl Read, destination: &Path) -> Result
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn isolated_http2_restarts_and_honors_stop() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::AppState::open(dir.path()).unwrap();
+        let mut cfg = state.config();
+        cfg.auth_enabled = true;
+        state.replace_config(cfg);
+        state.owner_auth.setup("owner", "test-only-password-123").unwrap();
+        let _shutdown = state.server_begin_start(3334).unwrap();
+        let mut config = state.tunnel_config();
+        config.cloudflare_token = "fake-test-token".into();
+        config.protocol = crate::config::TunnelProtocol::Http2;
+        state.replace_tunnel_config(config);
+        let bin = crate::config::bin_dir(dir.path());
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("cloudflared");
+        std::fs::write(&exe, r#"#!/bin/sh
+[ "$3" = http2 ] || exit 2
+echo "Registered tunnel connection"
+echo "attempt" >> "$0.count"
+exit 1
+"#).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        super::start(&state).unwrap();
+        let log = dir.path().join("logs/tunnel.jsonl");
+        let read = || std::fs::read_to_string(&log).unwrap_or_default();
+        for _ in 0..100 {
+            if read().matches("retry_scheduled").count() >= 2 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        super::stop(&state);
+        assert_eq!(read().matches("retry_scheduled").count(), 2);
+        assert!(!read().contains("fake-test-token"));
+        std::thread::sleep(std::time::Duration::from_millis(4200));
+        assert_eq!(std::fs::read_to_string(bin.join("cloudflared.count")).unwrap().lines().count(), 2);
+        assert_eq!(state.tunnel_status(), "stopped");
+    }
+
+    #[test]
+    fn health_resets_and_classifies_events() {
+        assert_eq!(super::next_failures(5, Some(200)), 0);
+        assert_eq!(super::next_failures(5, Some(503)), 6);
+        assert_eq!(super::next_failures(1, None), 2);
+        assert_eq!(super::connection_event("Registered tunnel connection token=private"), Some("connected"));
+        assert_eq!(super::connection_event("config=private"), None);
+    }
     use super::*;
 
     #[test]
@@ -633,7 +769,9 @@ mod tests {
         let _shutdown = state.server_begin_start(3334).unwrap();
         let exe = config::bin_dir(dir.path()).join("cloudflared");
         std::fs::write(&exe, r#"#!/bin/sh
-test "$4" = "test-only-token" || exit 1
+test "$2" = "--protocol" && test "$3" = "auto" || exit 1
+test "$4" = "--metrics" && test "$6" = "run" || exit 1
+test "$7" = "--token" && test "$8" = "test-only-token" || exit 1
 echo 'INF Registered tunnel connection' >&2
 echo 'INF Updated to new configuration config="{\"ingress\":[{\"hostname\":\"mcp.example.com\",\"service\":\"http://127.0.0.1:3334\"},{\"service\":\"http_status:404\"}]}" version=1' >&2
 exec sleep 5

@@ -178,7 +178,13 @@ pub fn resolve_path(
     let workspace = find_workspace(cfg, workspace)?;
     let raw = input.trim();
     let raw = if raw.is_empty() { "." } else { raw };
-    let raw_path = Path::new(raw);
+    let expanded;
+    let raw_path = if let Ok(rest) = Path::new(raw).strip_prefix("~") {
+        expanded = crate::config::home_dir().join(rest);
+        expanded.as_path()
+    } else {
+        Path::new(raw)
+    };
 
     let joined = if raw_path.is_absolute() || raw_path.has_root() {
         raw_path.to_path_buf()
@@ -455,8 +461,40 @@ fn tool_bash(cfg: &ServerConfig, args: &Value) -> Outcome {
             work_dir.display()
         ));
     }
+    #[cfg(target_os = "macos")]
+    check_mac_folder(&work_dir)?;
     let spec = resolve_shell(cfg, shell, &command)?;
     Ok(run_shell(cfg, spec, work_dir, timeout_sec, gui))
+}
+
+#[cfg(target_os = "macos")]
+fn check_mac_folder(dir: &Path) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static CHECKING: AtomicBool = AtomicBool::new(false);
+    let home = crate::config::home_dir();
+    let Some(folder) = ["Documents", "Desktop", "Downloads"].into_iter()
+        .find(|name| dir.starts_with(home.join(name))) else { return Ok(()) };
+    let hint = format!("无法确认 {folder} 访问权限，请查看 Mac 上的授权弹窗或系统设置 → 隐私与安全性 → 文件与文件夹 → Airlock。命令尚未执行。");
+    let begin = std::time::Instant::now();
+    while CHECKING.swap(true, Ordering::AcqRel) {
+        if begin.elapsed() >= Duration::from_secs(3) { return Err(hint); }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = dir.to_owned();
+    if std::thread::Builder::new().spawn(move || {
+        let result = std::fs::read_dir(path).map(drop);
+        CHECKING.store(false, Ordering::Release);
+        let _ = tx.send(result);
+    }).is_err() {
+        CHECKING.store(false, Ordering::Release);
+        return Err("无法启动目录检查".into());
+    }
+    match rx.recv_timeout(Duration::from_secs(3).saturating_sub(begin.elapsed())) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) if e.kind() != std::io::ErrorKind::PermissionDenied => Err(e.to_string()),
+        _ => Err(hint),
+    }
 }
 
 fn run_shell(
@@ -672,6 +710,14 @@ mod tests {
         assert!(is_known("bash"));
         assert!(!is_known("read_file"));
         assert!(!is_known("pair_request"));
+    }
+
+    #[test]
+    fn home_is_expanded_before_workspace_check() {
+        let (_ws, _outside, mut cfg) = fixture();
+        assert!(resolve_path(&cfg, None, "~/Documents").is_err());
+        cfg.workspaces[0].path = crate::config::home_dir().to_string_lossy().to_string();
+        assert_eq!(resolve_path(&cfg, None, "~").unwrap(), canonicalize_best(&crate::config::home_dir()));
     }
 
     #[test]

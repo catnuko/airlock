@@ -1104,6 +1104,7 @@ fn qa_corrupt_config_and_tunnel_files_do_not_crash() {
 #[test]
 fn qa_tunnel_patch_blank_tokens_preserve_existing_secrets() {
     let mut current = config::TunnelConfig {
+        protocol: config::TunnelProtocol::Auto,
         mode: config::TunnelMode::Named,
         cloudflare_token: "keep-me".into(),
         fixed_url: "https://example.test".into(),
