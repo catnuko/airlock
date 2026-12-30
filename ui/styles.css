@@ -2546,3 +2546,9 @@ html[data-theme="light"] .owner-modal { --owner-ink: #000; --owner-paper: #fff; 
 .legacy-auth { margin-top: 14px; border-top: 1px solid var(--border); }
 .legacy-auth summary { cursor: pointer; padding: 14px 2px; font-size: 13px; color: var(--text-2); font-weight: 550; }
 .legacy-auth .oauth-card { margin-top: 8px; }
+
+.api-result .modal-actions [data-action="modal-cancel"] { display: none; }
+.api-copy { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 10px; }
+.api-copy .btn { height: 41px; }
+.api-copy .field { min-width: 0; }
+.api-copy .input { width: 100%; font-family: monospace; }

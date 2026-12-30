@@ -88,7 +88,7 @@ through a **single bash shell tool** to the AI clients you trust — no Node.js 
 
 ### 从 Release 安装
 
-> 本 README 对应 **v0.3.1 源码版本**。可用安装包及最新正式版本以 [Releases](https://github.com/catnuko/airlock/releases) 为准。
+> 本 README 对应 **v0.3.4 源码版本**。可用安装包及最新正式版本以 [Releases](https://github.com/catnuko/airlock/releases) 为准。
 > 当前发布构建支持 Windows x64 / macOS Apple Silicon（aarch64）；也可直接使用下方源码构建。
 
 发版后从 [Releases](https://github.com/catnuko/airlock/releases) 下载。两种形态都提供：
@@ -143,6 +143,14 @@ claude mcp add --transport http airlock http://127.0.0.1:3334/mcp
 
 Claude Desktop / claude.ai 的自定义连接器（Connectors）中粘贴远端 `https://.../mcp` 地址即可，
 客户端会自动完成 OAuth 2.1 发现与授权。
+
+### 使用固定 Bearer Token
+
+在「日志与授权 → API Token 客户端 → 添加客户端」填写名称，选择永不过期（默认）或 7、30、90 天。生成后立即复制配置，关闭弹窗后无法再次查看原文。
+
+在支持自定义请求头的 HTTP MCP 客户端中填写 MCP 地址，请求头名称填 `Authorization`，值填 `Bearer <Token>`。远程连接仍需完成上述公网配置，使用 HTTPS 地址。持有者无需浏览器登录或两步验证，即可使用所有已允许的工作区和工具。请为每个客户端单独签发，避免把密钥提交到仓库。
+
+重置后请更新客户端配置。撤销会移除该条记录。两种操作都会使旧 Token 对后续请求失效。本机若关闭鉴权，仍允许匿名访问。
 
 **ChatGPT（Developer mode / Connectors）**
 

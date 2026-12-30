@@ -538,6 +538,7 @@ impl AppState {
                 username: None,
                 totp_enabled: false,
             }),
+            api_clients: self.db.api_clients().unwrap_or_default(),
             remote_clients: self.oauth_store.authorized_clients().unwrap_or_default(),
             oauth: OAuthView {
                 client_count: client_views.len(),
@@ -714,6 +715,7 @@ pub struct AppStateSnapshot {
     pub tunnel: TunnelView,
     pub oauth: OAuthView,
     pub owner_auth: OwnerStatus,
+    pub api_clients: Vec<crate::api_tokens::ApiClient>,
     pub remote_clients: Vec<crate::oauth_storage::AuthorizedClientView>,
     pub now: i64,
 }
@@ -1000,6 +1002,7 @@ mod tests {
         assert_eq!(
             keys(&value),
             vec![
+                "apiClients",
                 "binaries",
                 "config",
                 "dataDir",

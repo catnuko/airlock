@@ -373,7 +373,8 @@ async fn public_dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
             .map(|(_, v)| v.trim().to_string())
             .unwrap_or_default();
-        if !web.oauth.authenticated(&token).await {
+        let manual = state.db.accept_api(&token, config::now_ms());
+        if !manual && !web.oauth.authenticated(&token).await {
             let mut response = json_error(
                 StatusCode::UNAUTHORIZED,
                 "invalid_token",
@@ -396,7 +397,7 @@ async fn public_dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
         } else {
             match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
                 Ok(bytes) => {
-                    let _ = state.oauth_store.note_usage(&token);
+                    if !manual { let _ = state.oauth_store.note_usage(&token); }
                     let method = method.clone();
                     run_mcp(state.clone(), trace, move |state| mcp_transport(state, &method, &bytes)).await
                 }
@@ -1587,7 +1588,9 @@ fn mcp_endpoint(
             .unwrap_or_default();
 
         let now = config::now_ms();
-        let authenticated = if token.is_empty() {
+        let authenticated = if state.db.accept_api(&token, now) {
+            true
+        } else if token.is_empty() {
             false
         } else {
             match state.db.find_token(&token, "access", now) {
@@ -2230,6 +2233,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_bearer_on_loopback() {
+        let (_dir, state) = state();
+        let key = state.db.issue_api(None, "local".into(), 0).unwrap();
+        let ping = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
+        assert_eq!(json_call(&state, "/mcp", ping.clone(), Some(&key)).await.status, StatusCode::OK);
+        state.db.revoke_api(&state.db.api_clients().unwrap()[0].id).unwrap();
+        assert_eq!(json_call(&state, "/mcp", ping, Some(&key)).await.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn mcp_requires_a_valid_bearer_token() {
         let (_dir, state) = state();
         let missing = json_call(
@@ -2773,6 +2786,12 @@ mod tests {
             }
             s.finish()
         };
+        let manual = state.db.issue_api(None, "remote".into(), 30).unwrap();
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let check = |key: &str| send("POST", "/mcp", ping.into(), "application/json", "", key, "192.0.2.8");
+        assert_eq!(check(&manual).await.unwrap().status(), StatusCode::OK);
+        state.db.revoke_api(&state.db.api_clients().unwrap()[0].id).unwrap();
+        assert_eq!(check(&manual).await.unwrap().status(), StatusCode::UNAUTHORIZED);
         let status = |label: &str, r: &Resp, code: u16| {
             println!("{label}: {}", r.status());
             assert_eq!(r.status().as_u16(), code);

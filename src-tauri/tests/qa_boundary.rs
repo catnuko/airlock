@@ -15,6 +15,8 @@
 
 #![allow(dead_code)]
 
+#[path = "../src/api_tokens.rs"]
+mod api_tokens;
 #[path = "../src/audit.rs"]
 mod audit;
 #[path = "../src/config.rs"]

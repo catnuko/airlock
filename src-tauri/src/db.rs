@@ -1,6 +1,6 @@
 //! SQLite persistence for OAuth clients, authorization codes and tokens.
 //!
-//! Exactly three tables exist — clients, authorization codes and tokens.
+//! Manual API clients store only a digest of their bearer credential.
 //! No pre-registered client or secret is ever written by the app.
 
 use anyhow::{Context, Result};
@@ -9,6 +9,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS api_clients (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    digest BLOB NOT NULL UNIQUE,
+    expires_at INTEGER,
+    last_used_at INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS oauth_clients (
     client_id TEXT PRIMARY KEY,
     client_secret TEXT,
@@ -538,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_contains_only_the_three_oauth_tables() {
+    fn schema_contains_oauth_and_api_tables() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("oauth.db");
         let db = OAuthDb::open(&path).unwrap();
@@ -555,7 +563,7 @@ mod tests {
             .unwrap();
         let mut names = names;
         names.sort();
-        assert_eq!(names, vec!["oauth_clients", "oauth_codes", "oauth_tokens"]);
+        assert_eq!(names, vec!["api_clients", "oauth_clients", "oauth_codes", "oauth_tokens"]);
     }
 
     #[test]

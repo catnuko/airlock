@@ -45,6 +45,8 @@
     "owner_begin_totp",
     "owner_confirm_totp",
     "owner_disable_totp",
+    "issue_api_token",
+    "revoke_api_token",
     "revoke_remote_client",
     "revoke_token",
     "revoke_client",
@@ -393,7 +395,7 @@
   }
 
   function closeConfirm() {
-    els.modal.classList.remove("open", "owner-modal");
+    els.modal.classList.remove("open", "owner-modal", "api-result");
     els.modal.setAttribute("aria-hidden", "true");
     ui.confirm = null;
     els.modalBody.textContent = "";
@@ -1900,6 +1902,66 @@
       '</div></section>';
   }
 
+  function renderApiClients(snapshot) {
+    var rows = (snapshot.apiClients || []).map(function (client) {
+      var expired = client.expiresAt && client.expiresAt <= Date.now();
+      var attr = ' data-api-id="' + esc(client.id) + '"';
+      return '<div class="owner-client-row"><span class="owner-client-icon">' + icon("terminal") +
+        '</span><div class="owner-client-details"><div class="owner-client-title"><strong>' + esc(client.name) +
+        '</strong><span class="badge ' + (expired ? '' : 'badge-green') + '">' + (expired ? "已过期" : "可用") +
+        '</span></div><div class="owner-activity"><span>' + (client.expiresAt ? esc(fmtDate(client.expiresAt)) + " 到期" : "永不过期") +
+        '</span><span>最近使用 ' + (client.lastUsedAt ? esc(fmtDate(client.lastUsedAt)) : "暂无记录") +
+        '</span></div></div><div class="owner-actions"><button class="btn btn-sm btn-secondary" data-action="reset-api"' + attr +
+        '>重置</button><button class="btn btn-sm btn-danger-ghost" data-action="revoke-api"' + attr + '>撤销</button></div></div>';
+    });
+    return '<section class="oauth-card owner-auth-card"><div class="oauth-card-head"><span class="owner-card-title">' +
+      icon("link") + 'API Token 客户端</span><button class="btn btn-sm btn-primary" data-action="add-api">＋ 添加客户端</button></div>' +
+      '<div class="owner-connections">' + (rows.join("") || '<div class="list-empty owner-empty">为支持自定义请求头的客户端生成 Bearer Token</div>') + '</div></section>';
+  }
+
+  function editApiClient(client) {
+    var fields = client ? "" : ownerField("name", "客户端名称", "text").replace(" required", ' maxlength="64" required');
+    fields += '<label class="field owner-form-field"><span class="field-label">有效期</span>' +
+      '<select class="input" data-owner-field="days"><option value="0">永不过期</option><option value="7">7 天</option>' +
+      '<option value="30">30 天</option><option value="90">90 天</option></select></label>';
+    openOwnerForm(client ? "重置 " + client.name : "添加客户端",
+      (client ? "旧 Token 将立即失效。" : "") + "持有 Token 的客户端可在所有已允许的工作区执行命令。请仅交给信任的客户端。",
+      fields, async function (values) {
+        var token = await ownerCommand("issue_api_token", {
+          id: client ? client.id : null, name: client ? client.name : values.name, days: Number(values.days)
+        });
+        if (token) showApiToken(token);
+      }, "", client ? "重置 Token" : "生成 Token");
+  }
+
+  function showApiToken(token) {
+    var url = mcpUrl(ui.snapshot);
+    var auth = "Bearer " + token;
+    var config = {mcpServers: {airlock: {type: "http", url: url, headers: {Authorization: auth}}}};
+    openConfirm({title: "保存连接信息", message: "", danger: false, confirmLabel: "完成"});
+    els.modal.classList.add("owner-modal", "api-result");
+    els.modalBody.innerHTML = '<div class="owner-form-intro"><p>Token 仅显示一次，请妥善保存。' +
+      (url.startsWith("http://127.") ? "当前地址仅供本机使用，远程连接请改用公网 HTTPS 地址。" : "") +
+      '</p></div><div class="owner-form-fields"></div>';
+    function field(label, value) {
+      var row = document.createElement("div");
+      row.className = "api-copy";
+      row.innerHTML = '<label class="field owner-form-field"><span class="field-label">' + label +
+        '</span><input class="input" readonly spellcheck="false"></label><button class="btn btn-sm btn-secondary">复制</button>';
+      row.querySelector("input").value = value;
+      row.querySelector("button").onclick = async function () {
+        if (await writeClipboard(value)) this.textContent = "已复制";
+        else { row.querySelector("input").select(); showToast("请手动复制选中的内容", "error"); }
+      };
+      els.modalBody.querySelector(".owner-form-fields").appendChild(row);
+    }
+    field("MCP 地址", url);
+    field("Token", token);
+    field("请求头值 · Authorization", auth);
+    field("完整 JSON 配置", JSON.stringify(config));
+    els.modalConfirm.focus();
+  }
+
   function renderRemoteClients(snapshot) {
     var clients = Array.isArray(snapshot.remoteClients) ? snapshot.remoteClients : [];
     var now = Date.now();
@@ -2099,6 +2161,7 @@
     return (
       '<div class="oauth">' +
       renderRemoteClients(snapshot) +
+      renderApiClients(snapshot) +
       '<details class="legacy-auth" id="legacyAuth"' + (ui.legacyOpen ? ' open' : '') + '><summary>高级设置 · 本机旧版授权</summary>' +
       '<div class="section-head">' +
       '<span class="section-title">仅限本机 127.0.0.1</span>' +
@@ -2249,7 +2312,8 @@
       binaries: ui.snapshot.binaries,
       oauth: ui.snapshot.oauth,
       ownerAuth: ui.snapshot.ownerAuth,
-      remoteClients: ui.snapshot.remoteClients
+      remoteClients: ui.snapshot.remoteClients,
+      apiClients: ui.snapshot.apiClients
     });
   }
 
@@ -3055,6 +3119,19 @@
       case "set-log-source":
         setLogSource(element.getAttribute("data-source"));
         break;
+      case "add-api": editApiClient(null); break;
+      case "reset-api":
+      case "revoke-api": {
+        var api = (ui.snapshot.apiClients || []).find(function (c) { return c.id === element.getAttribute("data-api-id"); });
+        if (!api) break;
+        if (action === "reset-api") editApiClient(api);
+        else openConfirm({
+          title: "撤销 " + api.name + "？", message: "Token 将立即失效，并从列表中移除此客户端。",
+          confirmLabel: "撤销", danger: true,
+          onConfirm: function () { return ownerCommand("revoke_api_token", {id: api.id}, "已撤销 Token"); }
+        });
+        break;
+      }
       case "owner-setup": setupOwner(); break;
       case "owner-change-password": changeOwnerPassword(); break;
       case "owner-begin-totp": beginOwnerTotp(); break;
