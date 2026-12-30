@@ -254,11 +254,12 @@
     snapshot: null,
     loading: true,
     loadError: null,
-    tab: "workspaces",
+    tab: "overview",
+    filter: "全部",
+    search: "",
     logSource: "server",
     toolsOpen: false,
     runtimeOpen: false,
-    legacyOpen: false,
     busy: null,
     picking: false,
     installing: false,
@@ -691,7 +692,8 @@
     var runtimeDiscard = document.getElementById("runtimeDiscard");
     if (runtimeDiscard) runtimeDiscard.hidden = !runtimeDirty;
     var tab = document.getElementById("tab-tunnel");
-    if (tab) tab.classList.toggle("has-dirty", tunnelDirty || runtimeDirty);
+    if (tab) tab.classList.toggle("has-dirty", tunnelDirty);
+    document.getElementById("tab-settings").classList.toggle("has-dirty", runtimeDirty);
   }
 
   /* ---------------------------------------------------------------- status helpers */
@@ -1176,6 +1178,9 @@
       icon("copy") +
       "<span>复制</span></button>" +
       "</div>" +
+      (publicOn ? '<div class="urlbar"><span class="url-kicker">MCP</span><code class="url-text">' + esc(snapshot.server.localUrl) +
+        '</code><span class="url-tag">' + icon("monitor") + '本机</span><button class="btn btn-copy" data-copy="' +
+        esc(snapshot.server.localUrl) + '">' + icon("copy") + '<span>复制</span></button></div>' : '') +
       updateNotice() +
       cloudflaredNotice(snapshot) +
       tunnelErrorNotice(snapshot) +
@@ -1208,7 +1213,13 @@
 
   /* ---------------------------------------------------------------- render: tabs + actions */
   function syncTabs() {
-    var dirty = anyDraftDirty();
+    els.hero.hidden = ui.tab !== "overview";
+    document.getElementById("pageTitle").textContent = document.getElementById("tab-" + ui.tab).textContent;
+    if (ui.snapshot) {
+      var status = deriveStatus(ui.snapshot);
+      document.getElementById("railStatus").innerHTML = '<span class="status-dot ' + status.dot + '"></span>' + esc(status.label);
+    }
+    var dirty = tunnelDraftDirty();
     els.tabs.forEach(function (tab) {
       var active = tab.getAttribute("data-tab") === ui.tab;
       tab.classList.toggle("active", active);
@@ -1243,7 +1254,9 @@
           busyLabel: "重启中…"
         });
       }
-    } else {
+    } else if (ui.tab === "clients") {
+      html = actionButton("new-client", "＋ 添加客户端", {className:"btn-primary", disabled:!snapshot});
+    } else if (ui.tab === "logs") {
       var logCount = snapshot
         ? (snapshot.server.logs || []).length + (snapshot.tunnel.logs || []).length
         : 0;
@@ -1353,8 +1366,7 @@
       "/>" +
       '<span class="track"></span>' +
       "</label>" +
-      "</div>" +
-      renderStartupSettings(snapshot)
+      "</div>"
     );
   }
 
@@ -1560,8 +1572,7 @@
       '<button class="btn btn-sm btn-primary" data-action="save-tunnel">保存设置</button>' +
       "</div>" +
       "</div>" +
-      renderOwnerAuth(snapshot) +
-      renderRuntime(snapshot, runtimeDirty) +
+      '<button class="btn btn-ghost btn-sm" data-action="switch-tab" data-tab="settings">远程账号与认证设置 →</button>' +
       '<div class="section">' +
       '<div class="section-head">' +
       '<span class="section-title">30 秒接入</span>' +
@@ -1656,21 +1667,21 @@
       icon(snapshot.config.authEnabled !== false ? "shield" : "alert") +
       "</span>" +
       '<div class="safety-body">' +
-      '<div class="safety-title">OAuth 2.1 认证 <span class="badge ' +
+      '<div class="safety-title">MCP 访问认证 <span class="badge ' +
       (snapshot.config.authEnabled !== false ? "badge-green" : "badge-red") +
       '">' +
       (snapshot.config.authEnabled !== false ? "已开启" : "已关闭") +
       "</span></div>" +
       '<p class="safety-desc">' +
       (snapshot.config.authEnabled !== false
-        ? "客户端需完成 OAuth 授权才能调用 MCP 工具。"
+        ? "本机支持 API Token，公网支持 OAuth 和 API Token。"
         : "风险：任何拿到 MCP 地址的人都能执行本机命令，绝不要用于公网隧道。") +
       "</p>" +
       "</div>" +
       '<label class="switch" title="' +
       (snapshot.config.authEnabled !== false ? "关闭认证" : "开启认证") +
       '">' +
-      '<input type="checkbox" data-change="auth" aria-label="启用 OAuth 认证" ' +
+      '<input type="checkbox" data-change="auth" aria-label="启用 MCP 访问认证" ' +
       (snapshot.config.authEnabled !== false ? "checked " : "") +
       (ui.busy ? "disabled " : "") +
       "/>" +
@@ -2220,6 +2231,7 @@
     }
 
     return (
+      '<input type="search" class="input log-search" placeholder="搜索日志…" aria-label="搜索日志" value="' + esc(ui.search) + '">' +
       '<div class="logbar">' +
       '<div class="segmented" role="group" aria-label="日志来源">' +
       '<button class="seg' +
@@ -2241,8 +2253,7 @@
       "</div>" +
       '<div class="console" id="logConsole" role="log" tabindex="0" aria-label="' +
       (tunnel ? "隧道" : "MCP 服务") +
-      '日志"></div>' +
-      renderOAuth(snapshot)
+      '日志"></div>'
     );
   }
 
@@ -2278,6 +2289,7 @@
         ? ui.snapshot.tunnel.logs || []
         : ui.snapshot.server.logs || [];
     if (!Array.isArray(lines)) lines = [];
+    if (ui.search) lines = lines.filter(function (line) { return line.toLowerCase().includes(ui.search.toLowerCase()); });
     var sig = lines.length + "|" + (lines[0] || "") + "|" + (lines[lines.length - 1] || "");
     if (!force && sig === ui.logSig && consoleEl.dataset.sig === sig) return;
     ui.logSig = sig;
@@ -2290,9 +2302,9 @@
           : "启动 MCP 服务后日志会实时出现在这里";
       consoleEl.innerHTML =
         '<div class="console-empty">' +
-        esc(emptyTitle) +
+        esc(ui.search ? "没有匹配的日志" : emptyTitle) +
         "<span>" +
-        esc(emptyHint) +
+        esc(ui.search ? "试试其他关键词" : emptyHint) +
         "</span></div>";
       return;
     }
@@ -2310,11 +2322,75 @@
       config: ui.snapshot.config,
       tunnelConfig: ui.snapshot.tunnelConfig,
       binaries: ui.snapshot.binaries,
-      oauth: ui.snapshot.oauth,
+      recent: ui.tab === "overview" ? ui.snapshot.server.logs.slice(-4) : null,
       ownerAuth: ui.snapshot.ownerAuth,
-      remoteClients: ui.snapshot.remoteClients,
-      apiClients: ui.snapshot.apiClients
+      remoteClients: ui.tab === "clients" || ui.tab === "overview" ? ui.snapshot.remoteClients : null,
+      apiClients: ui.tab === "clients" || ui.tab === "overview" ? ui.snapshot.apiClients : null
     });
+  }
+
+  function renderOverview(s) {
+    function metric(tab, symbol, name, count) {
+      return '<button class="metric" data-action="switch-tab" data-tab="' + tab + '">' +
+        icon(symbol) + '<span>' + name + '</span><b>' + count + '</b>' + icon("arrow-right") + '</button>';
+    }
+    var lines = (s.server.logs || []).slice(-4).reverse();
+    var total = (s.apiClients || []).length + (s.remoteClients || []).length;
+    return '<div class="metrics">' + metric("workspaces", "folder", "工作区", s.config.workspaces.length) +
+      metric("clients", "link", "客户端", total) +
+      '<button class="metric" data-action="toggle-tools">' + icon("terminal") + '<span>可用工具</span><b>' +
+      s.tools.length + '</b>' + icon("chevron") + '</button></div>' +
+      '<div class="activity-head"><strong>最近活动</strong><button class="btn btn-ghost btn-sm" data-action="switch-tab" data-tab="logs">全部日志 ' +
+      icon("arrow-right") + '</button></div><div class="activity">' +
+      (lines.map(function (line) {
+        var parts = /^\[([^\]]+)\]\s*(.*)$/.exec(line);
+        return '<div><time>' + esc(parts ? parts[1] : "—") + '</time><span title="' + esc(line) + '">' +
+          esc(parts ? parts[2] : line) + '</span></div>';
+      }).join("") || '<div class="list-empty">暂无服务活动</div>') + '</div>';
+  }
+
+  function clientList(s) {
+    var api = (s.apiClients || []).map(function (c) {
+      return {name:c.name, key:c.id, used:c.lastUsedAt, expires:c.expiresAt, kind:"API Token"};
+    });
+    var oauth = (s.remoteClients || []).map(function (c) {
+      return {name:c.name, key:c.consentId, used:c.lastUsedAt, expires:c.accessExpiresAt, kind:"OAuth",
+        renewable:c.refreshPermanent || c.refreshExpiresAt > Date.now()};
+    });
+    var all = oauth.concat(api).sort(function (a,b) { return (b.used || 0) - (a.used || 0); });
+    var tabs = [["全部",all.length],["OAuth",oauth.length],["API Token",api.length]].map(function (pair) {
+      var selected = pair[0] === ui.filter;
+      return '<button class="btn btn-sm btn-ghost" data-action="filter-clients" aria-pressed="' + selected +
+        '" data-kind="' + pair[0] + '">' + pair[0] + ' <small>' + pair[1] + '</small></button>';
+    }).join("");
+    var rows = all.filter(function(c){return ui.filter === "全部" || c.kind === ui.filter;}).map(function(c){
+      var manual = c.kind === "API Token";
+      var valid = (manual && !c.expires) || c.expires > Date.now();
+      var status = valid ? "有效" : c.renewable ? "可刷新" : manual ? "已过期" : "需重连";
+      var expiry = manual ? (c.expires ? fmtDate(c.expires) + " 到期" : "永不过期") : "浏览器授权";
+      var attr = manual ? ' data-api-id="' + esc(c.key) + '"' :
+        ' data-consent-id="' + esc(c.key) + '" data-client-name="' + esc(c.name) + '"';
+      function option(action,label) {
+        return '<button class="btn btn-sm btn-ghost" data-action="' + action + '"' + attr + '>' + label + '</button>';
+      }
+      return '<div class="client-line"><span class="client-symbol">' + icon(manual ? "key" : "link") +
+        '</span><div><strong>' + esc(c.name) + '</strong><small>最近使用 · ' + (c.used ? esc(fmtDate(c.used)) : "暂无记录") +
+        '</small></div><div>' + c.kind + '<small>' + esc(expiry) + '</small></div><span class="state-pill ' +
+        (valid || c.renewable ? 'ok' : '') + '">' + status + '</span><details class="more" name="clients"><summary aria-label="管理 ' +
+        esc(c.name) + '">•••</summary><div>' + (manual ? option("reset-api","重置令牌") + option("revoke-api","撤销") :
+        option("revoke-remote-client","吊销授权") + option("remove-remote-client","移除")) + '</div></details></div>';
+    }).join("");
+    return '<div class="filters">' + tabs + '</div><div class="clients">' +
+      (rows || '<div class="list-empty">暂无客户端<br><span>点击右上角添加客户端，选择接入方式。</span></div>') +
+      '</div><p class="hint">' + icon("shield") + ' 客户端共享已允许的工作区。只向信任的客户端提供访问权限。</p>';
+  }
+
+  function addClient() {
+    openConfirm({title:"添加客户端", danger:false, confirmLabel:"完成"});
+    els.modalBody.innerHTML = '<div class="choices"><button data-action="choose-api">' + icon("key") +
+      '<span>API Token<small>生成密钥，复制请求头或完整 JSON 配置</small></span>' + icon("arrow-right") +
+      '</button><button data-action="choose-oauth">' + icon("link") +
+      '<span>OAuth<small>使用公网地址，在浏览器登录并批准授权</small></span>' + icon("arrow-right") + '</button></div>';
   }
 
   function renderPanelBody(force) {
@@ -2335,13 +2411,16 @@
       els.panelBody.innerHTML = renderWorkspaces(snapshot);
     } else if (ui.tab === "tunnel") {
       els.panelBody.innerHTML = renderTunnel(snapshot);
+    } else if (ui.tab === "overview") {
+      els.panelBody.innerHTML = renderOverview(snapshot);
+    } else if (ui.tab === "clients") {
+      els.panelBody.innerHTML = clientList(snapshot);
+    } else if (ui.tab === "settings") {
+      els.panelBody.innerHTML = renderOwnerAuth(snapshot) + renderRuntime(snapshot, runtimeDraftDirty()) +
+        '<div class="section">' + renderStartupSettings(snapshot) + '</div>';
       attachRuntimeDetails();
     } else {
       els.panelBody.innerHTML = renderLogs(snapshot);
-      var legacy = document.getElementById("legacyAuth");
-      if (legacy) legacy.addEventListener("toggle", function () {
-        if (legacy.isConnected) ui.legacyOpen = legacy.open;
-      });
       renderLogConsole(true);
     }
     syncDirtyUI();
@@ -2362,7 +2441,7 @@
     syncTabs();
     renderHero(force);
     renderPanelActions();
-    var editing = ui.tab === "tunnel" && anyDraftDirty();
+    var editing = (ui.tab === "tunnel" && tunnelDraftDirty()) || (ui.tab === "settings" && runtimeDraftDirty());
     if (!editing || force) {
       renderPanelBody(force);
     }
@@ -2568,13 +2647,13 @@
       return;
     }
     if (ui.busy) return;
-    if (!checked && !window.confirm("关闭 OAuth 后，任何拿到 MCP 地址的人都能执行本机命令。仅可在回环或可信内网使用，确认继续？")) {
+    if (!checked && !window.confirm("关闭认证后，任何拿到 MCP 地址的人都能执行本机命令。仅可在回环或可信内网使用，确认继续？")) {
       renderAll({ force: true });
       return;
     }
     await persistConfig(
       configFromSnapshot({ authEnabled: Boolean(checked) }),
-      checked ? "OAuth 认证已开启" : "OAuth 认证已关闭（请仅用于本机/可信内网）"
+      checked ? "MCP 访问认证已开启" : "MCP 访问认证已关闭（请仅用于本机/可信内网）"
     );
   }
 
@@ -2808,6 +2887,7 @@
   }
 
   function showUpdateBanner() {
+    setTab("overview");
     ui.update.dismissed = false;
     renderHero(true);
     var mainEl = document.getElementById("main");
@@ -2998,9 +3078,10 @@
 
   /* ---------------------------------------------------------------- ui actions */
   function setTab(tab) {
-    if (tab !== "workspaces" && tab !== "tunnel" && tab !== "logs") return;
+    if (!els.tabs.some(function (item) { return item.dataset.tab === tab; })) return;
     if (ui.tab === tab) return;
     ui.tab = tab;
+    document.getElementById("main").scrollTop = 0;
     renderAll({ force: true });
   }
 
@@ -3032,6 +3113,28 @@
   /* ---------------------------------------------------------------- events */
   function handleAction(action, element) {
     switch (action) {
+      case "filter-clients":
+        ui.filter = element.dataset.kind;
+        renderPanelBody(true);
+        break;
+      case "new-client": addClient(); break;
+      case "choose-api":
+        closeConfirm();
+        ui.filter = "全部";
+        editApiClient(null);
+        break;
+      case "choose-oauth": {
+        closeConfirm();
+        var url = ui.snapshot.tunnel.mcpUrl;
+        if (url && ui.snapshot.tunnel.status === "running") {
+          openConfirm({title:"通过 OAuth 连接", message:"将公网地址填入客户端，在浏览器中登录并批准授权。", danger:false, confirmLabel:"完成"});
+          els.modalBody.innerHTML += '<button class="btn btn-secondary oauth-copy" data-copy="' + esc(url) + '">' + esc(url) + icon("copy") + '</button>';
+        } else {
+          setTab("tunnel");
+          showToast("请先连接固定域名的公网隧道");
+        }
+        break;
+      }
       case "switch-tab":
         setTab(element.getAttribute("data-tab"));
         break;
@@ -3201,6 +3304,9 @@
     document.addEventListener("click", function (event) {
       var target = event.target instanceof Element ? event.target : null;
       if (!target) return;
+      document.querySelectorAll(".more[open]").forEach(function (menu) {
+        if (!menu.querySelector("summary").contains(target)) menu.open = false;
+      });
       var copyButton = target.closest("[data-copy]");
       if (copyButton) {
         event.preventDefault();
@@ -3212,6 +3318,9 @@
       handleAction(actionElement.getAttribute("data-action"), actionElement);
     });
 
+    document.addEventListener("input", function (e) {
+      if (e.target.matches(".log-search")) { ui.search = e.target.value; renderLogConsole(true); }
+    });
     var onDraftEdit = function (event) {
       var target = event.target;
       if (!(target instanceof Element)) return;
@@ -3268,8 +3377,8 @@
       var index = els.tabs.indexOf(tabButton);
       if (index === -1) return;
       var next = null;
-      if (event.key === "ArrowRight") next = els.tabs[(index + 1) % els.tabs.length];
-      else if (event.key === "ArrowLeft") next = els.tabs[(index - 1 + els.tabs.length) % els.tabs.length];
+      if (event.key === "ArrowRight" || event.key === "ArrowDown") next = els.tabs[(index + 1) % els.tabs.length];
+      else if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = els.tabs[(index - 1 + els.tabs.length) % els.tabs.length];
       else if (event.key === "Home") next = els.tabs[0];
       else if (event.key === "End") next = els.tabs[els.tabs.length - 1];
       if (!next) return;

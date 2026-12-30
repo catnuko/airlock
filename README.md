@@ -73,7 +73,7 @@ through a **single bash shell tool** to the AI clients you trust — no Node.js 
 | 🐚 **单个跨平台 MCP 工具** | `bash` —— 执行 Shell 命令，`workspace` / `cwd` 受工作区白名单约束 |
 | 🔐 **OAuth 2.1 + PKCE** | 内置 OAuth 服务，RFC 8414 / RFC 9728 自动发现、动态客户端注册、ChatGPT 客户端元数据、远程强制 S256、精确回调匹配、刷新令牌轮换及即时吊销 |
 | 👤 **远程登录与两步验证** | 桌面端首次设密、Argon2 密码哈希、8 小时浏览器会话、可选 TOTP、失败限流；无需外部身份服务。远程 MCP 访问令牌有效期 30 天，长期刷新授权，可随时吊销 |
-| 🔗 **授权管理** | 统一列表展示远程客户端状态、授权与最近使用时间、令牌有效期，支持吊销和移除；旧本机 OAuth 记录折叠在高级区域 |
+| 🔗 **授权管理** | 统一列表展示远程客户端状态、授权与最近使用时间、令牌有效期，支持吊销和移除；支持按 OAuth 和 API Token 筛选。旧本机 OAuth 管理入口已移除，升级不会撤销既有令牌 |
 | 🛡 **工作区白名单** | 对工作目录进行路径规范化与符号链接解析；这是工作目录约束，不是 shell 的文件系统沙箱 |
 | 🐚 **跨平台 Shell** | Windows 自动探测 Git Bash → PowerShell，`CREATE_NO_WINDOW` + 进程树超时清理；macOS/Linux 使用 `$SHELL` 与独立进程组 |
 | 🌐 **隧道** | Cloudflare Named（只填 Token，自动识别固定域名）；日志自动把 Token 脱敏为 `***` |
@@ -88,7 +88,7 @@ through a **single bash shell tool** to the AI clients you trust — no Node.js 
 
 ### 从 Release 安装
 
-> 本 README 对应 **v0.3.4 源码版本**。可用安装包及最新正式版本以 [Releases](https://github.com/catnuko/airlock/releases) 为准。
+> 本 README 对应 **v0.3.5 源码版本**。可用安装包及最新正式版本以 [Releases](https://github.com/catnuko/airlock/releases) 为准。
 > 当前发布构建支持 Windows x64 / macOS Apple Silicon（aarch64）；也可直接使用下方源码构建。
 
 发版后从 [Releases](https://github.com/catnuko/airlock/releases) 下载。两种形态都提供：
@@ -128,8 +128,8 @@ npm run build        # 产出安装包（tauri build）
 
 ## 30 秒接入 · Connect in 30 seconds
 
-1. 打开 Airlock，在 **工作区** 中添加需要使用的文件夹。若需公网连接，在「隧道与接入」中开启 OAuth、设置远程账号密码（两步验证可选），保存 Cloudflare Named Tunnel Token。Cloudflare 中配置一条指向本机 MCP 端口的固定 HTTPS 公网路由，启动后自动识别域名。
-2. 点击 **一键启动**，复制顶部的 MCP 地址：
+1. 打开 Airlock，在 **工作区** 中添加需要使用的文件夹。若需公网连接，在「设置 → 运行参数」开启 MCP 访问认证，在「设置」配置远程账号密码（两步验证可选），再到「公网访问」保存 Cloudflare Named Tunnel Token。Cloudflare 中配置一条指向本机 MCP 端口的固定 HTTPS 公网路由，启动后自动识别域名。
+2. 在「概览」点击 **一键启动**，复制对应的 MCP 地址：
    - 仅本地：`http://127.0.0.1:3334/mcp`
    - 公网隧道：`https://<your-tunnel-domain>/mcp`
 3. 把地址填进你的 AI 客户端：
@@ -146,7 +146,7 @@ Claude Desktop / claude.ai 的自定义连接器（Connectors）中粘贴远端 
 
 ### 使用固定 Bearer Token
 
-在「日志与授权 → API Token 客户端 → 添加客户端」填写名称，选择永不过期（默认）或 7、30、90 天。生成后立即复制配置，关闭弹窗后无法再次查看原文。
+在「客户端 → 添加客户端 → API Token」填写名称，选择永不过期（默认）或 7、30、90 天。生成后立即复制配置，关闭弹窗后无法再次查看原文。
 
 在支持自定义请求头的 HTTP MCP 客户端中填写 MCP 地址，请求头名称填 `Authorization`，值填 `Bearer <Token>`。远程连接仍需完成上述公网配置，使用 HTTPS 地址。持有者无需浏览器登录或两步验证，即可使用所有已允许的工作区和工具。请为每个客户端单独签发，避免把密钥提交到仓库。
 
@@ -174,7 +174,7 @@ Claude Desktop / claude.ai 的自定义连接器（Connectors）中粘贴远端 
 ```
 
 远程客户端会打开系统浏览器进入 Airlock 登录和授权页；确认客户端名称、回调来源与请求权限后批准即可。
-已授权的客户端可在 **日志与授权** 页查看状态、吊销或移除。
+已授权的客户端可在 **客户端** 页查看状态、吊销或移除。
 
 ---
 
