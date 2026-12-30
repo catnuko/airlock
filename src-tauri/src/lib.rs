@@ -1,6 +1,7 @@
 //! Airlock application shell: window, tray, cleanup and the IPC commands.
 
 mod api_tokens;
+mod client_details;
 mod audit;
 mod config;
 mod db;
@@ -668,6 +669,9 @@ pub fn run() {
             owner_confirm_totp,
             owner_disable_totp,
             api_tokens::issue_api_token,
+            api_tokens::reveal_api_token,
+            client_details::client_details,
+            client_details::set_client_workspaces,
             api_tokens::revoke_api_token,
             revoke_remote_client,
             revoke_token,

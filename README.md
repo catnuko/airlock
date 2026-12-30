@@ -88,7 +88,7 @@ through a **single bash shell tool** to the AI clients you trust — no Node.js 
 
 ### 从 Release 安装
 
-> 本 README 对应 **v0.3.5 源码版本**。可用安装包及最新正式版本以 [Releases](https://github.com/catnuko/airlock/releases) 为准。
+> 本 README 对应 **v0.3.6 源码版本**。可用安装包及最新正式版本以 [Releases](https://github.com/catnuko/airlock/releases) 为准。
 > 当前发布构建支持 Windows x64 / macOS Apple Silicon（aarch64）；也可直接使用下方源码构建。
 
 发版后从 [Releases](https://github.com/catnuko/airlock/releases) 下载。两种形态都提供：
@@ -146,9 +146,15 @@ Claude Desktop / claude.ai 的自定义连接器（Connectors）中粘贴远端 
 
 ### 使用固定 Bearer Token
 
-在「客户端 → 添加客户端 → API Token」填写名称，选择永不过期（默认）或 7、30、90 天。生成后立即复制配置，关闭弹窗后无法再次查看原文。
+在「客户端 → 添加客户端 → API Token」填写名称，选择永不过期（默认）或 7、30、90 天。创建时可指定工作区。点击客户端行可查看连接地址和最近 100 条已认证请求，修改工作区后下一次请求生效。OAuth 客户端在授权完成后可分配工作区。
 
-在支持自定义请求头的 HTTP MCP 客户端中填写 MCP 地址，请求头名称填 `Authorization`，值填 `Bearer <Token>`。远程连接仍需完成上述公网配置，使用 HTTPS 地址。持有者无需浏览器登录或两步验证，即可使用所有已允许的工作区和工具。请为每个客户端单独签发，避免把密钥提交到仓库。
+新建及重置的 API Token 在本机加密保存，可从详情选择「查看 Token 与配置」。请保护本机账户及数据目录，能操作桌面应用的人也能查看令牌。旧版只保存摘要的令牌需重置后才能回看。重置不会改变工作区选择。
+
+「全部工作区」沿用全局设置。「指定工作区」限制工具启动目录，未选择目录则停用工具。Shell 进程仍拥有本机系统账号的文件权限。本机关闭访问认证时允许匿名请求。
+
+客户端日志中的访问域名来自 Host，Origin 为请求方可选声明，公网 IP 取自 CF-Connecting-IP，本机 IP 来自连接对端。仅用于排查，不能作为身份凭证。HTTP 状态表示传输结果，工具执行失败也可能返回 HTTP 200。
+
+在支持自定义请求头的 HTTP MCP 客户端中填写 MCP 地址，请求头名称填 `Authorization`，值填 `Bearer <Token>`。远程连接仍需完成上述公网配置，使用 HTTPS 地址。持有者无需浏览器登录或两步验证，即可在授权的工作区启动工具。请为每个客户端单独签发，避免把密钥提交到仓库。
 
 重置后请更新客户端配置。撤销会移除该条记录。两种操作都会使旧 Token 对后续请求失效。本机若关闭鉴权，仍允许匿名访问。
 

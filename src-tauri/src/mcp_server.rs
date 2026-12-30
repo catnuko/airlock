@@ -62,7 +62,7 @@ pub async fn serve(
         "MCP server listening on http://127.0.0.1:{}",
         listener.local_addr().map(|addr| addr.port()).unwrap_or(0)
     ));
-    axum::serve(listener, router(state))
+    axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async move {
             let _ = shutdown.await;
         })
@@ -118,6 +118,7 @@ async fn dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
         path.as_str()
     };
     let trace = request.extensions().get::<RequestTrace>().copied();
+    let peer = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|a| a.0.ip());
     let query = request.uri().query().unwrap_or("").to_string();
     let base = base_url(request.headers(), state.server_port());
 
@@ -257,7 +258,7 @@ async fn dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
         ("GET", "/oauth/authorize") => authorize_page(&state, &query),
         ("POST", "/oauth/authorize") => authorize_decision(&state, &headers, &body),
         ("POST", "/oauth/token") => issue_token(&state, &headers, &body),
-        (_, "/mcp") => run_mcp(state, trace, move |state| mcp_endpoint(state, &method, &headers, &body, &base)).await,
+        (_, "/mcp") => run_mcp(state, trace, move |state| mcp_endpoint(state, &method, &headers, &body, &base, peer)).await,
         _ => {
             state.push_server_log(format!("HTTP 404: {method} {path}"));
             json_error(StatusCode::NOT_FOUND, "not_found", "Unknown endpoint")
@@ -395,11 +396,15 @@ async fn public_dispatch(state: Arc<AppState>, request: Request<Body>) -> Resp {
                 "Remote access is unavailable",
             )
         } else {
+            let Ok(key) = crate::client_details::access_key(&state.db, &token, manual) else {
+                return json_error(StatusCode::UNAUTHORIZED, "invalid_token", "Client no longer available");
+            };
+            let access = crate::client_details::Access::new(key, request.headers(), None, true);
             match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
                 Ok(bytes) => {
                     if !manual { let _ = state.oauth_store.note_usage(&token); }
                     let method = method.clone();
-                    run_mcp(state.clone(), trace, move |state| mcp_transport(state, &method, &bytes)).await
+                    run_mcp(state.clone(), trace, move |state| client_request(state, &method, &bytes, access)).await
                 }
                 Err(_) => json_error(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -1567,6 +1572,7 @@ fn mcp_endpoint(
     headers: &HeaderMap,
     body: &[u8],
     base_url: &str,
+    peer: Option<std::net::IpAddr>,
 ) -> Resp {
     // Auth can be disabled explicitly in config (loopback / trusted network only).
     let auth_required = {
@@ -1574,7 +1580,7 @@ fn mcp_endpoint(
         cfg.auth_enabled
     };
 
-    if auth_required {
+    if auth_required || headers.get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).is_some_and(|v|v.split_whitespace().nth(1).is_some_and(|t|t.starts_with("alk_"))) {
         let token = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
@@ -1589,7 +1595,11 @@ fn mcp_endpoint(
 
         let now = config::now_ms();
         let authenticated = if state.db.accept_api(&token, now) {
-            true
+            let Ok(key) = crate::client_details::access_key(&state.db, &token, true) else {
+                return json_error(StatusCode::UNAUTHORIZED, "invalid_token", "Client no longer available");
+            };
+            let access = crate::client_details::Access::new(key, headers, peer, false);
+            return client_request(state, method, body, access);
         } else if token.is_empty() {
             false
         } else {
@@ -1630,10 +1640,21 @@ fn mcp_endpoint(
         }
     }
 
-    mcp_transport(state, method, body)
+    mcp_transport(state, method, body, &state.config(), false)
 }
 
-fn mcp_transport(state: &AppState, method: &Method, body: &[u8]) -> Resp {
+fn client_request(state: &AppState, method: &Method, body: &[u8], access: crate::client_details::Access) -> Resp {
+    let response = match crate::client_details::scoped(&state.db, &access.key, state.config()) {
+        Ok((cfg, limited)) => mcp_transport(state, method, body, &cfg, limited),
+        Err(_) => json_error(StatusCode::FORBIDDEN, "access_denied", "Cannot load workspace permissions"),
+    };
+    if access.finish(&state.db, method.as_str(), body, response.status().as_u16()).is_err() {
+        state.push_server_log("Failed to record client access");
+    }
+    response
+}
+
+fn mcp_transport(state: &AppState, method: &Method, body: &[u8], cfg: &ServerConfig, limited: bool) -> Resp {
     match *method {
         Method::OPTIONS => empty_response(StatusCode::NO_CONTENT),
         Method::DELETE => json_response(StatusCode::OK, &json!({})),
@@ -1645,7 +1666,7 @@ fn mcp_transport(state: &AppState, method: &Method, body: &[u8]) -> Resp {
             );
             response
         }
-        Method::POST => mcp_post(state, body),
+        Method::POST => mcp_post(state, body, cfg, limited),
         _ => {
             let mut response = empty_response(StatusCode::METHOD_NOT_ALLOWED);
             response.headers_mut().insert(
@@ -1657,7 +1678,7 @@ fn mcp_transport(state: &AppState, method: &Method, body: &[u8]) -> Resp {
     }
 }
 
-fn mcp_post(state: &AppState, body: &[u8]) -> Resp {
+fn mcp_post(state: &AppState, body: &[u8], cfg: &ServerConfig, limited: bool) -> Resp {
     if body.is_empty() {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -1683,7 +1704,7 @@ fn mcp_post(state: &AppState, body: &[u8]) -> Resp {
         Value::Array(messages) => {
             let mut responses = Vec::new();
             for message in &messages {
-                if let Some(response) = handle_rpc(state, message) {
+                if let Some(response) = handle_rpc(state, message, cfg, limited) {
                     responses.push(response);
                 }
             }
@@ -1693,7 +1714,7 @@ fn mcp_post(state: &AppState, body: &[u8]) -> Resp {
                 json_response(StatusCode::OK, &Value::Array(responses))
             }
         }
-        Value::Object(_) => match handle_rpc(state, &payload) {
+        Value::Object(_) => match handle_rpc(state, &payload, cfg, limited) {
             Some(response) => json_response(StatusCode::OK, &response),
             None => empty_response(StatusCode::ACCEPTED),
         },
@@ -1704,7 +1725,7 @@ fn mcp_post(state: &AppState, body: &[u8]) -> Resp {
     }
 }
 
-fn handle_rpc(state: &AppState, message: &Value) -> Option<Value> {
+fn handle_rpc(state: &AppState, message: &Value, cfg: &ServerConfig, limited: bool) -> Option<Value> {
     let object = message.as_object()?;
     let method = object.get("method").and_then(Value::as_str).unwrap_or("");
     let id = object.get("id").cloned().filter(|value| !value.is_null());
@@ -1751,7 +1772,17 @@ fn handle_rpc(state: &AppState, message: &Value) -> Option<Value> {
         "ping" => Ok(json!({})),
         "tools/list" => {
             state.push_server_log("MCP tools/list");
-            Ok(json!({ "tools": tools::schemas() }))
+            let mut schemas = tools::schemas();
+            if limited {
+                if cfg.workspaces.is_empty() {
+                    schemas.clear();
+                } else {
+                    let choices: Vec<_> = cfg.workspaces.iter().flat_map(|w| [&w.id, &w.name])
+                        .collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+                    schemas[0]["inputSchema"]["properties"]["workspace"]["enum"] = json!(choices);
+                }
+            }
+            Ok(json!({ "tools": schemas }))
         }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -1769,8 +1800,7 @@ fn handle_rpc(state: &AppState, message: &Value) -> Option<Value> {
                     args = tool_args_preview(&arguments)
                 ));
                 let started = Instant::now();
-                let config: ServerConfig = state.config();
-                let result = tools::call(&config, name, &arguments);
+                let result = tools::call(cfg, name, &arguments);
                 let duration = started.elapsed().as_millis();
                 let ok = !result.is_error;
                 state.audit.operation(
@@ -2230,6 +2260,31 @@ mod tests {
             .iter()
             .any(|token| token.last_used_at.is_some()));
         assert!(after_use.clients[0].last_used_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn client_workspace_scope_can_change_without_rotation() {
+        let (_dir, state) = state();
+        let roots = crate::client_details::selection(&state.config(), Some(vec!["work".into()])).unwrap();
+        let token = state.db.issue_saved(None, "scoped".into(), 0, Some(&state.owner_auth), roots).unwrap();
+        let key = crate::client_details::access_key(&state.db, &token, true).unwrap();
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        let first = json_call(&state, "/mcp", list.clone(), Some(&token)).await.json();
+        assert_eq!(first["result"]["tools"][0]["inputSchema"]["properties"]["workspace"]["enum"],json!(["Work","work"]));
+        let other = tempfile::tempdir().unwrap();
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bash","arguments":{"command":"echo ok","cwd":other.path()}}});
+        let denied = json_call(&state, "/mcp", call, Some(&token)).await.json();
+        assert_eq!(denied["result"]["isError"], true);
+        state.db.lock().execute("UPDATE client_rules SET roots='[]' WHERE client=?", [&key]).unwrap();
+        let result = json_call(&state,"/mcp",list.clone(),Some(&token)).await.json();
+        assert_eq!(result["result"]["tools"],json!([]));
+        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bash","arguments":{"command":"echo ok"}}});
+        let disabled = json_call(&state, "/mcp", call, Some(&token)).await.json();
+        assert_eq!(disabled["result"]["isError"], true);
+        state.db.lock().execute("DELETE FROM client_rules WHERE client=?", [&key]).unwrap();
+        let result = json_call(&state,"/mcp",list,Some(&token)).await.json();
+        assert_eq!(result["result"]["tools"][0]["name"],"bash");
+        assert_eq!(crate::client_details::details(&state,&key).unwrap()["logs"].as_array().unwrap().len(),5);
     }
 
     #[tokio::test]
@@ -3060,6 +3115,11 @@ mod tests {
         .await
         .unwrap();
         status("Authenticated MCP tools/list", &r, 200);
+        let key = format!("oauth:{id}");
+        let entry = crate::client_details::details(&state, &key).unwrap();
+        assert_eq!(entry["logs"][0]["host"], "airlock.example");
+        assert_eq!(entry["logs"][0]["ip"], ip);
+        assert_eq!(entry["logs"][0]["method"], "POST tools/list");
         let answer: Value = serde_json::from_str(&body_text(r).await).unwrap();
         assert_eq!(answer["result"]["tools"][0]["name"], "bash");
         let r = send("GET", &authorize_uri, String::new(), "", &session, "", ip)

@@ -17,6 +17,8 @@
 
 #[path = "../src/api_tokens.rs"]
 mod api_tokens;
+#[path = "../src/client_details.rs"]
+mod client_details;
 #[path = "../src/audit.rs"]
 mod audit;
 #[path = "../src/config.rs"]

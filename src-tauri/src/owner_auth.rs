@@ -195,23 +195,29 @@ impl OwnerAuth {
         Some(raw.into())
     }
     fn encrypt(&self, secret: &[u8]) -> Result<String> {
-        let key = self.mac("totp-encryption", "");
+        self.seal("totp-encryption", secret)
+    }
+    pub(crate) fn seal(&self, purpose: &str, secret: &[u8]) -> Result<String> {
+        let key = self.mac(purpose, "");
         let cipher = XChaCha20Poly1305::new((&key).into());
         let n = random::<24>();
         let encrypted = cipher
             .encrypt(XNonce::from_slice(&n), secret)
-            .map_err(|_| anyhow!("TOTP encryption failed"))?;
+            .map_err(|_| anyhow!("secret encryption failed"))?;
         let mut bytes = n.to_vec();
         bytes.extend(encrypted);
         Ok(URL_SAFE_NO_PAD.encode(bytes))
     }
     fn decrypt(&self, encrypted: &str) -> Result<Vec<u8>> {
+        self.unseal("totp-encryption", encrypted)
+    }
+    pub(crate) fn unseal(&self, purpose: &str, encrypted: &str) -> Result<Vec<u8>> {
         let bytes = URL_SAFE_NO_PAD.decode(encrypted)?;
-        ensure!(bytes.len() > 24, "invalid TOTP ciphertext");
-        let key = self.mac("totp-encryption", "");
+        ensure!(bytes.len() > 24, "invalid ciphertext");
+        let key = self.mac(purpose, "");
         XChaCha20Poly1305::new((&key).into())
             .decrypt(XNonce::from_slice(&bytes[..24]), &bytes[24..])
-            .map_err(|_| anyhow!("TOTP decryption failed"))
+            .map_err(|_| anyhow!("secret decryption failed"))
     }
     pub fn status(&self) -> Result<OwnerStatus> {
         let info: Option<(String, bool)> = self

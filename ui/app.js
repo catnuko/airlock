@@ -45,6 +45,9 @@
     "owner_begin_totp",
     "owner_confirm_totp",
     "owner_disable_totp",
+    "client_details",
+    "set_client_workspaces",
+    "reveal_api_token",
     "issue_api_token",
     "revoke_api_token",
     "revoke_remote_client",
@@ -396,7 +399,7 @@
   }
 
   function closeConfirm() {
-    els.modal.classList.remove("open", "owner-modal", "api-result");
+    els.modal.classList.remove("open", "owner-modal", "api-result", "client-modal");
     els.modal.setAttribute("aria-hidden", "true");
     ui.confirm = null;
     els.modalBody.textContent = "";
@@ -1930,19 +1933,104 @@
       '<div class="owner-connections">' + (rows.join("") || '<div class="list-empty owner-empty">为支持自定义请求头的客户端生成 Bearer Token</div>') + '</div></section>';
   }
 
+  function workspaceFields(ids) {
+    var limited = Array.isArray(ids);
+    return '<fieldset class="scope"><legend>工作区</legend><label><input type="checkbox" data-all ' +
+      (limited ? '' : 'checked') + '> 全部工作区（包括以后新增）</label><div class="scope-list">' +
+      ui.snapshot.config.workspaces.map(function(w) {
+        return '<label title="' + esc(w.path) + '"><input type="checkbox" data-root value="' + esc(w.id) +
+          '" ' + (limited && ids.includes(w.id) ? 'checked' : '') + '> ' + esc(w.name || w.id) + '<small>' +
+          esc(w.path) + '</small></label>';
+      }).join("") + '</div><small>取消全选后可指定目录。未选目录将停用工具。仅限制命令的启动目录，不能隔离 Shell 文件访问。</small>' +
+      (ui.snapshot.config.authEnabled ? '' : '<small>当前本机允许匿名访问，请先在设置中开启访问认证。</small>') + '</fieldset>';
+  }
+
+  function collectScope() {
+    var all = els.modalBody.querySelector("[data-all]");
+    if (!all) return;
+    var collect = ui.confirm.collect;
+    ui.confirm.collect = function () {
+      var values = collect();
+      if (!values) return null;
+      values.workspaces = all.checked ? null : Array.from(els.modalBody.querySelectorAll("[data-root]:checked"), function (e) { return e.value; });
+      return values;
+    };
+  }
+
+  async function showClient(kind, id) {
+    var manual = kind === "api";
+    var client = ((manual ? ui.snapshot.apiClients : ui.snapshot.remoteClients) || []).find(function (c) {
+      return (manual ? c.id : c.consentId) === id;
+    });
+    if (!client || !ensureInteractive()) return;
+    var args = {kind:kind,id:id};
+    openConfirm({title:client.name, message:"正在读取客户端…", danger:false, confirmLabel:"完成"});
+    els.modal.classList.add("client-modal");
+    var dialog = ui.confirm;
+    function time(ms) { return ms ? new Date(ms).toLocaleString("zh-CN", {hour12:false}) : "暂无记录"; }
+    try {
+      var data = await ipc("client_details",args);
+      if (ui.confirm !== dialog) return;
+      var logs = data.logs;
+      var last = logs[0] || {};
+      var url = manual ? mcpUrl(ui.snapshot) : (ui.snapshot.tunnel.status === "running" && ui.snapshot.tunnel.mcpUrl);
+      var scope = data.workspaces === null ? "全部工作区" : ui.snapshot.config.workspaces.filter(function(w){
+        return data.workspaces.includes(w.id);
+      }).map(function(w){return w.name || w.id;}).join("、") || "未授权任何目录";
+      function source(row) {
+        return (row.ip || "未知 IP") + (row.public ? " · Cloudflare 请求头" : " · 本机连接");
+      }
+      var body = els.modalBody;
+      body.innerHTML = '<div class="client-summary"><div><small>认证方式</small>' + (manual ? "API Token" : "OAuth") +
+        '</div><div><small>最近访问</small>' + esc(time(Math.max(client.lastUsedAt || 0,last.at || 0))) +
+        '</div><div><small>访问域名</small>' + esc(last.host || "—") + '</div><div><small>来源 IP</small>' +
+        (last.at ? esc(source(last)) : "—") + '</div></div><div class="detail-row"><span>工作区 · ' + esc(scope) +
+        '</span><button class="btn btn-secondary btn-sm" id="scopeEdit">修改</button></div>' +
+        '<div class="detail-row"><strong>连接信息</strong>' +
+        (manual ? '<button class="btn btn-sm btn-secondary" id="revealKey">' + (data.saved ? "查看 Token 与配置" : "重置令牌") + '</button>' : '') +
+        '</div>' + (url ? '<button class="detail-url" data-copy="' + esc(url) + '">' + esc(url) + icon("copy") + '</button>' : '公网隧道未连接') +
+        (manual && !data.saved ? '<small>此令牌仅存有摘要，无法查看原文。重置会使原令牌失效。</small>' : '') +
+        '<div class="detail-row"><strong>访问日志 · 最近 ' + logs.length + ' 条</strong><button id="refreshAccess" class="btn btn-ghost btn-sm">' +
+        icon("refresh") + '刷新</button></div><div class="access-list">' +
+        (logs.map(function(row){
+          return '<div><b>' + esc(row.method) + ' · HTTP ' + esc(row.status) + '</b><time>' + esc(time(row.at)) +
+            '</time><small>' + esc(source(row)) + ' → ' + esc(row.host || "未知域名") + '</small>' +
+            (row.origin ? '<small>Origin · ' + esc(row.origin) + '</small>' : '') + '</div>';
+        }).join("") || '<small>暂无可关联的访问记录，新请求会在完成后显示。</small>') + '</div>';
+      body.querySelector("#refreshAccess").onclick = function(){closeConfirm();showClient(kind,id);};
+      body.querySelector("#scopeEdit").onclick = function(){
+        closeConfirm();
+        openOwnerForm("修改工作区",client.name + " · 保存后下一次请求生效。", workspaceFields(data.workspaces),async function(values){
+          await ownerCommand("set_client_workspaces",Object.assign({},args,values),"工作区已更新");
+          showClient(kind,id);
+        },"","保存");
+        collectScope();
+      };
+      if (manual) body.querySelector("#revealKey").onclick = async function(){
+        if (!data.saved) { closeConfirm(); editApiClient(client); return; }
+        try {
+          var key = await ipc("reveal_api_token",{id:id});
+          if (dialog === ui.confirm) { closeConfirm(); showApiToken(key); }
+        } catch(e) { showToast(errorMessage(e),"error"); }
+      };
+    } catch(e) { if (ui.confirm === dialog) els.modalBody.textContent = errorMessage(e); }
+  }
+
   function editApiClient(client) {
     var fields = client ? "" : ownerField("name", "客户端名称", "text").replace(" required", ' maxlength="64" required');
     fields += '<label class="field owner-form-field"><span class="field-label">有效期</span>' +
       '<select class="input" data-owner-field="days"><option value="0">永不过期</option><option value="7">7 天</option>' +
       '<option value="30">30 天</option><option value="90">90 天</option></select></label>';
+    if (!client) fields += workspaceFields(null);
     openOwnerForm(client ? "重置 " + client.name : "添加客户端",
-      (client ? "旧 Token 将立即失效。" : "") + "持有 Token 的客户端可在所有已允许的工作区执行命令。请仅交给信任的客户端。",
+      (client ? "旧 Token 将立即失效。" : "") + "令牌将加密保存在本机，可从客户端详情查看。请仅交给信任的客户端。",
       fields, async function (values) {
         var token = await ownerCommand("issue_api_token", {
-          id: client ? client.id : null, name: client ? client.name : values.name, days: Number(values.days)
+          id: client ? client.id : null, name: client ? client.name : values.name, days: Number(values.days), workspaces:values.workspaces || null
         });
         if (token) showApiToken(token);
       }, "", client ? "重置 Token" : "生成 Token");
+    if (!client) collectScope();
   }
 
   function showApiToken(token) {
@@ -1951,7 +2039,7 @@
     var config = {mcpServers: {airlock: {type: "http", url: url, headers: {Authorization: auth}}}};
     openConfirm({title: "保存连接信息", message: "", danger: false, confirmLabel: "完成"});
     els.modal.classList.add("owner-modal", "api-result");
-    els.modalBody.innerHTML = '<div class="owner-form-intro"><p>Token 仅显示一次，请妥善保存。' +
+    els.modalBody.innerHTML = '<div class="owner-form-intro"><p>可从客户端详情再次查看。请勿分享密钥。' +
       (url.startsWith("http://127.") ? "当前地址仅供本机使用，远程连接请改用公网 HTTPS 地址。" : "") +
       '</p></div><div class="owner-form-fields"></div>';
     function field(label, value) {
@@ -2373,8 +2461,8 @@
       function option(action,label) {
         return '<button class="btn btn-sm btn-ghost" data-action="' + action + '"' + attr + '>' + label + '</button>';
       }
-      return '<div class="client-line"><span class="client-symbol">' + icon(manual ? "key" : "link") +
-        '</span><div><strong>' + esc(c.name) + '</strong><small>最近使用 · ' + (c.used ? esc(fmtDate(c.used)) : "暂无记录") +
+      return '<div class="client-line" data-client-key="' + esc(c.key) + '" data-client-kind="' + (manual?"api":"oauth") + '"><span class="client-symbol">' + icon(manual ? "key" : "link") +
+        '</span><div><button class="client-name" data-action="details">' + esc(c.name) + '</button><small>最近使用 · ' + (c.used ? esc(fmtDate(c.used)) : "暂无记录") +
         '</small></div><div>' + c.kind + '<small>' + esc(expiry) + '</small></div><span class="state-pill ' +
         (valid || c.renewable ? 'ok' : '') + '">' + status + '</span><details class="more" name="clients"><summary aria-label="管理 ' +
         esc(c.name) + '">•••</summary><div>' + (manual ? option("reset-api","重置令牌") + option("revoke-api","撤销") :
@@ -2382,7 +2470,7 @@
     }).join("");
     return '<div class="filters">' + tabs + '</div><div class="clients">' +
       (rows || '<div class="list-empty">暂无客户端<br><span>点击右上角添加客户端，选择接入方式。</span></div>') +
-      '</div><p class="hint">' + icon("shield") + ' 客户端共享已允许的工作区。只向信任的客户端提供访问权限。</p>';
+      '</div><p class="hint">' + icon("shield") + ' 点击客户端查看连接信息、修改工作区或排查访问记录。</p>';
   }
 
   function addClient() {
@@ -3307,6 +3395,11 @@
       document.querySelectorAll(".more[open]").forEach(function (menu) {
         if (!menu.querySelector("summary").contains(target)) menu.open = false;
       });
+      var row = target.closest("[data-client-key]");
+      if (row && !target.closest(".more")) {
+        showClient(row.dataset.clientKind,row.dataset.clientKey);
+        return;
+      }
       var copyButton = target.closest("[data-copy]");
       if (copyButton) {
         event.preventDefault();

@@ -472,6 +472,7 @@ impl OAuthDb {
 /// Adding nullable columns is backwards compatible; existing authorized
 /// clients get their `last_authorized_at` backfilled from their first token.
 fn migrate(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "api_clients", "sealed_token", "TEXT")?;
     add_column_if_missing(conn, "oauth_clients", "last_authorized_at", "INTEGER")?;
     add_column_if_missing(conn, "oauth_tokens", "last_used_at", "INTEGER")?;
     conn.execute(

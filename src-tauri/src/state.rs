@@ -104,6 +104,7 @@ impl AppState {
             config::save_tunnel_config(&data_dir, &tunnel_config)?;
         }
         let db = OAuthDb::open(&config::db_path(&data_dir))?;
+        crate::client_details::init(&db)?;
         let audit = AuditLog::open(&data_dir)?;
         let owner_auth = OwnerAuth::new(db.clone(), &data_dir)?;
         let oauth_store = SqliteOAuthStore::new(db.clone())?;
