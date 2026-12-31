@@ -940,7 +940,7 @@ async fn qa_mcp_bash_tool_call_guards_and_removed_tools() {
     // Server log must include tool arguments, escaping newlines into one line.
     let multiline = call("bash", json!({"command":"echo a\necho b"})).await;
     assert!(!tool_is_error(&multiline), "{}", multiline.body);
-    let logs = state.snapshot().server.logs.join("\n");
+    let logs = state.snapshot().server.logs.into_iter().map(|log| log.line).collect::<Vec<_>>().join("\n");
     assert!(
         logs.contains(r#"MCP tools/call bash {"command":"echo a\necho b"}"#),
         "server log missing bash arguments: {logs}"

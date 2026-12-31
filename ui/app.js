@@ -160,8 +160,8 @@
           "[09:41:03] listening on http://127.0.0.1:3334",
           "[09:41:03] MCP endpoint ready: /mcp",
           "[09:42:19] oauth: client registered (Claude Desktop)",
-          "[09:43:07] tools/list → 1 tool (bash)",
-          "[09:44:52] bash: git status --short"
+          { line: "[09:43:07] tools/list → 1 tool (bash)", client: { id: "demo-claude", name: "Claude Desktop" } },
+          { line: "[09:44:52] bash: git status --short", client: { id: "demo-codex", name: "Codex" } }
         ]
       },
       tunnel: {
@@ -261,6 +261,7 @@
     filter: "全部",
     search: "",
     logSource: "server",
+    logClientId: "",
     toolsOpen: false,
     runtimeOpen: false,
     busy: null,
@@ -1967,37 +1968,26 @@
     openConfirm({title:client.name, message:"正在读取客户端…", danger:false, confirmLabel:"完成"});
     els.modal.classList.add("client-modal");
     var dialog = ui.confirm;
-    function time(ms) { return ms ? new Date(ms).toLocaleString("zh-CN", {hour12:false}) : "暂无记录"; }
     try {
       var data = await ipc("client_details",args);
       if (ui.confirm !== dialog) return;
-      var logs = data.logs;
-      var last = logs[0] || {};
+      var clientId = manual ? client.id : client.clientId;
       var url = manual ? mcpUrl(ui.snapshot) : (ui.snapshot.tunnel.status === "running" && ui.snapshot.tunnel.mcpUrl);
       var scope = data.workspaces === null ? "全部工作区" : ui.snapshot.config.workspaces.filter(function(w){
         return data.workspaces.includes(w.id);
       }).map(function(w){return w.name || w.id;}).join("、") || "未授权任何目录";
-      function source(row) {
-        return (row.ip || "未知 IP") + (row.public ? " · Cloudflare 请求头" : " · 本机连接");
-      }
       var body = els.modalBody;
       body.innerHTML = '<div class="client-summary"><div><small>认证方式</small>' + (manual ? "API Token" : "OAuth") +
-        '</div><div><small>最近访问</small>' + esc(time(Math.max(client.lastUsedAt || 0,last.at || 0))) +
-        '</div><div><small>访问域名</small>' + esc(last.host || "—") + '</div><div><small>来源 IP</small>' +
-        (last.at ? esc(source(last)) : "—") + '</div></div><div class="detail-row"><span>工作区 · ' + esc(scope) +
+        '</div><div><small>最近访问</small>' + (client.lastUsedAt ? esc(fmtDate(client.lastUsedAt)) : "暂无记录") +
+        '</div><div class="client-id-detail"><small>客户端 ID</small><button class="detail-url" data-copy="' +
+        esc(clientId) + '">' + esc(clientId) + icon("copy") + '</button></div></div>' +
+        '<div class="detail-row"><span>工作区 · ' + esc(scope) +
         '</span><button class="btn btn-secondary btn-sm" id="scopeEdit">修改</button></div>' +
         '<div class="detail-row"><strong>连接信息</strong>' +
         (manual ? '<button class="btn btn-sm btn-secondary" id="revealKey">' + (data.saved ? "查看 Token 与配置" : "重置令牌") + '</button>' : '') +
         '</div>' + (url ? '<button class="detail-url" data-copy="' + esc(url) + '">' + esc(url) + icon("copy") + '</button>' : '公网隧道未连接') +
-        (manual && !data.saved ? '<small>此令牌仅存有摘要，无法查看原文。重置会使原令牌失效。</small>' : '') +
-        '<div class="detail-row"><strong>访问日志 · 最近 ' + logs.length + ' 条</strong><button id="refreshAccess" class="btn btn-ghost btn-sm">' +
-        icon("refresh") + '刷新</button></div><div class="access-list">' +
-        (logs.map(function(row){
-          return '<div><b>' + esc(row.method) + ' · HTTP ' + esc(row.status) + '</b><time>' + esc(time(row.at)) +
-            '</time><small>' + esc(source(row)) + ' → ' + esc(row.host || "未知域名") + '</small>' +
-            (row.origin ? '<small>Origin · ' + esc(row.origin) + '</small>' : '') + '</div>';
-        }).join("") || '<small>暂无可关联的访问记录，新请求会在完成后显示。</small>') + '</div>';
-      body.querySelector("#refreshAccess").onclick = function(){closeConfirm();showClient(kind,id);};
+        (manual && !data.saved ? '<small>此令牌仅存有摘要，无法查看原文。重置会使原令牌失效。</small>' : '');
+      animateContent(body);
       body.querySelector("#scopeEdit").onclick = function(){
         closeConfirm();
         openOwnerForm("修改工作区",client.name + " · 保存后下一次请求生效。", workspaceFields(data.workspaces),async function(values){
@@ -2319,7 +2309,10 @@
     }
 
     return (
+      '<div class="log-filters">' +
       '<input type="search" class="input log-search" placeholder="搜索日志…" aria-label="搜索日志" value="' + esc(ui.search) + '">' +
+      (tunnel ? "" : '<input type="search" class="input log-client-filter" placeholder="按客户端 ID 筛选" aria-label="按客户端 ID 筛选" value="' + esc(ui.logClientId) + '">') +
+      "</div>" +
       '<div class="logbar">' +
       '<div class="segmented" role="group" aria-label="日志来源">' +
       '<button class="seg' +
@@ -2345,8 +2338,14 @@
     );
   }
 
-  function logLineHtml(line) {
-    var text = String(line === null || line === undefined ? "" : line);
+  function logText(entry) {
+    return typeof entry === "string" ? entry : entry.line;
+  }
+
+  function logLineHtml(entry) {
+    var text = logText(entry);
+    var client = entry.client;
+    var clientLabel = client && (client.name || "未命名客户端");
     var match = /^(\[[^\]]+\]|\d{2}:\d{2}:\d{2})\s*([\s\S]*)$/.exec(text);
     var stamp = match ? match[1].replace(/^\[|\]$/g, "") : "";
     var message = match ? match[2] : text;
@@ -2364,6 +2363,8 @@
       '">' +
       (stamp ? '<span class="log-time">' + esc(stamp) + "</span>" : "") +
       '<span class="log-msg">' +
+      (client ? '<button class="log-client" data-action="filter-log-client" data-client-id="' + esc(client.id) +
+        '" title="' + esc("筛选客户端 " + clientLabel + " · " + client.id) + '">' + esc(clientLabel) + '</button> ' : "") +
       esc(message) +
       "</span></div>"
     );
@@ -2377,8 +2378,14 @@
         ? ui.snapshot.tunnel.logs || []
         : ui.snapshot.server.logs || [];
     if (!Array.isArray(lines)) lines = [];
-    if (ui.search) lines = lines.filter(function (line) { return line.toLowerCase().includes(ui.search.toLowerCase()); });
-    var sig = lines.length + "|" + (lines[0] || "") + "|" + (lines[lines.length - 1] || "");
+    var clientId = ui.logSource === "server" ? ui.logClientId.trim() : "";
+    if (clientId) lines = lines.filter(function (entry) { return entry.client && entry.client.id === clientId; });
+    var query = ui.search.toLowerCase();
+    if (query) lines = lines.filter(function (entry) {
+      return logText(entry).toLowerCase().includes(query) || (entry.client &&
+        (entry.client.name.toLowerCase().includes(query) || entry.client.id.toLowerCase().includes(query)));
+    });
+    var sig = JSON.stringify([ui.logSource, clientId, query, lines]);
     if (!force && sig === ui.logSig && consoleEl.dataset.sig === sig) return;
     ui.logSig = sig;
     consoleEl.dataset.sig = sig;
@@ -2390,9 +2397,9 @@
           : "启动 MCP 服务后日志会实时出现在这里";
       consoleEl.innerHTML =
         '<div class="console-empty">' +
-        esc(ui.search ? "没有匹配的日志" : emptyTitle) +
+        esc(clientId || query ? "没有匹配的日志" : emptyTitle) +
         "<span>" +
-        esc(ui.search ? "试试其他关键词" : emptyHint) +
+        esc(clientId ? "检查客户端 ID，或清空筛选查看全部日志" : query ? "试试其他关键词" : emptyHint) +
         "</span></div>";
       return;
     }
@@ -2430,10 +2437,12 @@
       s.tools.length + '</b>' + icon("chevron") + '</button></div>' +
       '<div class="activity-head"><strong>最近活动</strong><button class="btn btn-ghost btn-sm" data-action="switch-tab" data-tab="logs">全部日志 ' +
       icon("arrow-right") + '</button></div><div class="activity">' +
-      (lines.map(function (line) {
+      (lines.map(function (entry) {
+        var line = logText(entry);
         var parts = /^\[([^\]]+)\]\s*(.*)$/.exec(line);
-        return '<div><time>' + esc(parts ? parts[1] : "—") + '</time><span title="' + esc(line) + '">' +
-          esc(parts ? parts[2] : line) + '</span></div>';
+        var message = (entry.client ? (entry.client.name || "未命名客户端") + " · " : "") + (parts ? parts[2] : line);
+        return '<div><time>' + esc(parts ? parts[1] : "—") + '</time><span title="' + esc(message) + '">' +
+          esc(message) + '</span></div>';
       }).join("") || '<div class="list-empty">暂无服务活动</div>') + '</div>';
   }
 
@@ -3165,12 +3174,21 @@
   }
 
   /* ---------------------------------------------------------------- ui actions */
+  function animateContent(element) {
+    if (!element || !element.animate || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    element.animate(
+      [{ opacity: 0.55, transform: "translateY(4px)" }, { opacity: 1, transform: "translateY(0)" }],
+      { duration: 160, easing: "ease-out" }
+    );
+  }
+
   function setTab(tab) {
     if (!els.tabs.some(function (item) { return item.dataset.tab === tab; })) return;
     if (ui.tab === tab) return;
     ui.tab = tab;
     document.getElementById("main").scrollTop = 0;
     renderAll({ force: true });
+    animateContent(els.panelBody);
   }
 
   function setLogSource(source) {
@@ -3180,7 +3198,7 @@
     ui.logAutoScroll = true;
     renderPanelBody(true);
     syncTabs();
-    renderLogConsole(true);
+    animateContent(document.getElementById("logConsole"));
   }
 
   function toggleTools() {
@@ -3274,6 +3292,14 @@
       case "stop_tunnel":
         runSnapshotCommand("stop_tunnel", SNAPSHOT_MESSAGES.stop_tunnel);
         break;
+      case "filter-log-client": {
+        ui.logClientId = element.dataset.clientId;
+        var field = els.panelBody.querySelector(".log-client-filter");
+        field.value = ui.logClientId;
+        field.focus();
+        renderLogConsole(true);
+        break;
+      }
       case "clear-logs":
         runSnapshotCommand("clear_logs", SNAPSHOT_MESSAGES.clear_logs);
         break;
@@ -3412,7 +3438,13 @@
     });
 
     document.addEventListener("input", function (e) {
-      if (e.target.matches(".log-search")) { ui.search = e.target.value; renderLogConsole(true); }
+      if (e.target.matches(".log-search")) {
+        ui.search = e.target.value;
+        renderLogConsole(true);
+      } else if (e.target.matches(".log-client-filter")) {
+        ui.logClientId = e.target.value;
+        renderLogConsole(true);
+      }
     });
     var onDraftEdit = function (event) {
       var target = event.target;

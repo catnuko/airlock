@@ -88,7 +88,7 @@ through a **single bash shell tool** to the AI clients you trust — no Node.js 
 
 ### 从 Release 安装
 
-> 本 README 对应 **v0.3.6 源码版本**。可用安装包及最新正式版本以 [Releases](https://github.com/catnuko/airlock/releases) 为准。
+> 本 README 对应 **v0.3.7 源码版本**。可用安装包及最新正式版本以 [Releases](https://github.com/catnuko/airlock/releases) 为准。
 > 当前发布构建支持 Windows x64 / macOS Apple Silicon（aarch64）；也可直接使用下方源码构建。
 
 发版后从 [Releases](https://github.com/catnuko/airlock/releases) 下载。两种形态都提供：

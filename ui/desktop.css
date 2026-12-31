@@ -65,7 +65,8 @@ html[data-theme] .rail .seg.active,.filters [aria-pressed=true] {background:var(
 .choices small {display:block}
 .choices .icon:last-child {margin-left:auto}
 .oauth-copy {max-width:100%;margin-top:12px;white-space:normal;overflow-wrap:anywhere}
-.log-search {margin-bottom:16px}
+.log-filters {display:flex;flex-wrap:wrap;gap:8px;margin-bottom:9px}
+.log-filters .input {flex:1 1 180px;min-width:0}
 .main .console {height:calc(100vh - 220px);max-height:none;min-height:200px}
 @media(max-width:820px){
   .app .topbar {flex-basis:145px;padding:18px 9px 12px}
@@ -97,7 +98,6 @@ html[data-theme] .rail .seg.active,.filters [aria-pressed=true] {background:var(
 .main .owner-auth-body {padding:10px}
 .main .mode-tile {padding:6px 8px}
 .main .runtime summary {height:32px;font-size:12px}
-.main .log-search {margin-bottom:9px}
 .main .console {height:calc(100vh - 169px)}
 .filters {margin-bottom:11px}
 .client-line {padding:11px 13px;grid-template-columns:32px minmax(0,1.3fr) minmax(0,1fr) auto 30px;gap:10px}
@@ -135,6 +135,10 @@ html[data-theme] .rail .seg.active,.filters [aria-pressed=true] {background:var(
 .detail-row,.detail-url {display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;margin-top:9px;color:var(--text)}
 .detail-row {min-height:28px}
 .detail-url {margin-top:4px;cursor:pointer;background:var(--rail);padding:8px;border:1px solid var(--border);border-radius:7px;text-align:left;font-size:12px}
-.access-list {max-height:205px;overflow:auto;margin-top:5px}
-.access-list>div {border-top:1px solid var(--border);padding:7px 0}
-.access-list time {float:right;color:var(--text-2);font-size:11px}
+.client-id-detail {grid-column:1/-1}
+.log-client {display:inline;border:0;border-radius:4px;padding:0 5px;background:var(--rail);color:var(--text);font:inherit;font-weight:600;cursor:pointer}
+.log-client:hover {background:var(--row-hover);text-decoration:underline}
+.client-line,.detail-url,.log-client {transition:background-color .16s ease,transform .14s ease}
+@media (prefers-reduced-motion: no-preference) {
+  .client-name:active,.detail-url:active,.log-client:active {transform:scale(.98)}
+}

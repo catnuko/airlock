@@ -26,12 +26,25 @@ const MAX_LOG_LINE: usize = 6_000;
 
 pub type Emitter = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LogClient {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerLog {
+    pub line: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<LogClient>,
+}
+
 #[derive(Debug, Default)]
 pub struct ServerRuntime {
     pub status: String,
     pub started_at: Option<i64>,
     pub port: u16,
-    pub logs: Vec<String>,
+    pub logs: Vec<ServerLog>,
     pub shutdown: Option<oneshot::Sender<()>>,
 }
 
@@ -236,9 +249,16 @@ impl AppState {
     // -- logging ----------------------------------------------------------
 
     pub fn push_server_log(&self, message: impl AsRef<str>) {
+        self.push_mcp_log(message, None);
+    }
+
+    pub fn push_mcp_log(&self, message: impl AsRef<str>, client: Option<&LogClient>) {
         {
             let mut server = Self::lock(&self.server);
-            push_log(&mut server.logs, message.as_ref(), MAX_SERVER_LOGS);
+            push_log(&mut server.logs, message.as_ref(), MAX_SERVER_LOGS, |line| ServerLog {
+                line,
+                client: client.cloned(),
+            });
         }
         self.notify();
     }
@@ -249,7 +269,7 @@ impl AppState {
         let sanitized = crate::tunnel::sanitize(message.as_ref(), &secrets);
         {
             let mut tunnel = Self::lock(&self.tunnel);
-            push_log(&mut tunnel.logs, &sanitized, MAX_TUNNEL_LOGS);
+            push_log(&mut tunnel.logs, &sanitized, MAX_TUNNEL_LOGS, std::convert::identity);
         }
         self.notify();
     }
@@ -289,7 +309,7 @@ impl AppState {
             server.started_at = None;
             server.shutdown = None;
             if was_running {
-                push_log(&mut server.logs, message.as_ref(), MAX_SERVER_LOGS);
+                push_log(&mut server.logs, message.as_ref(), MAX_SERVER_LOGS, |line| ServerLog { line, client: None });
             }
         }
         self.notify();
@@ -306,7 +326,7 @@ impl AppState {
             server.status = "stopped".to_string();
             server.started_at = None;
             if was_running {
-                push_log(&mut server.logs, "MCP server stopped", MAX_SERVER_LOGS);
+                push_log(&mut server.logs, "MCP server stopped", MAX_SERVER_LOGS, |line| ServerLog { line, client: None });
             }
         }
         self.notify();
@@ -399,7 +419,7 @@ impl AppState {
             Some(code) => format!("Tunnel process exited with code {code}"),
             None => "Tunnel process exited".to_string(),
         };
-        push_log(&mut tunnel.logs, &message, MAX_TUNNEL_LOGS);
+        push_log(&mut tunnel.logs, &message, MAX_TUNNEL_LOGS, std::convert::identity);
         drop(tunnel);
         self.notify();
     }
@@ -411,7 +431,7 @@ impl AppState {
             tunnel.pid = None;
             tunnel.public_url = None;
             tunnel.error = None;
-            push_log(&mut tunnel.logs, message.as_ref(), MAX_TUNNEL_LOGS);
+            push_log(&mut tunnel.logs, message.as_ref(), MAX_TUNNEL_LOGS, std::convert::identity);
         }
         self.notify();
     }
@@ -556,7 +576,7 @@ impl AppState {
     }
 }
 
-fn push_log(buffer: &mut Vec<String>, message: &str, max: usize) {
+fn push_log<T>(buffer: &mut Vec<T>, message: &str, max: usize, make_entry: impl Fn(String) -> T) {
     for line in message.lines() {
         let clean = line.replace('\r', "");
         let clean = clean.trim_end();
@@ -564,7 +584,7 @@ fn push_log(buffer: &mut Vec<String>, message: &str, max: usize) {
             continue;
         }
         let clean: String = clean.chars().take(MAX_LOG_LINE).collect();
-        buffer.push(format!("[{}] {clean}", config::clock()));
+        buffer.push(make_entry(format!("[{}] {clean}", config::clock())));
     }
     if buffer.len() > max {
         let excess = buffer.len() - max;
@@ -651,7 +671,7 @@ pub struct ServerView {
     pub status: String,
     pub started_at: Option<i64>,
     pub local_url: String,
-    pub logs: Vec<String>,
+    pub logs: Vec<ServerLog>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1128,7 +1148,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(config::config_path(dir.path()), b"{ broken json").unwrap();
         let state = AppState::open(dir.path()).unwrap();
-        let logs = state.snapshot().server.logs.join("\n");
+        let logs = state.snapshot().server.logs.into_iter().map(|log| log.line).collect::<Vec<_>>().join("\n");
         assert!(logs.contains("config.json"), "{logs}");
         assert!(logs.contains("Failed to parse"), "{logs}");
         // A broken file is reported, never silently overwritten.
